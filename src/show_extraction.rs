@@ -101,10 +101,13 @@ fn rejected(label: &str, detail: impl std::fmt::Display) -> String {
     format!("{label}: {detail}")
 }
 /// Comparison form for model quotations: whitespace collapsed, curly quotes
-/// straightened (as monthly `fold`) and en/em dashes made hyphens. Monthly
-/// keeps its own stricter `fold`.
+/// straightened (as monthly `fold`), en/em dashes made hyphens, and literal
+/// `*` and backtick characters (HN markup the model may drop) removed. Callers
+/// must reject an empty folded value. Monthly keeps its own stricter `fold`.
 fn fold_quote(text: &str) -> String {
-    extraction::fold(text).replace(['\u{2013}', '\u{2014}'], "-")
+    extraction::fold(text)
+        .replace(['\u{2013}', '\u{2014}'], "-")
+        .replace(['*', '`'], "")
 }
 /// URL fields can carry mojibake control characters a model cannot reproduce.
 /// Whitespace (newlines, tabs) is kept: URL support tokenizes on it.
@@ -227,7 +230,7 @@ pub fn validate(
         }
         let value = text(source, &e.source_field)
             .ok_or_else(|| rejected("source field unavailable", &at))?;
-        let quoted = if e.value.trim().is_empty() {
+        let quoted = if fold_quote(&e.value).is_empty() {
             false
         } else if e.source_field == "url" {
             // Exact, apart from whitespace and control characters (mojibake).
@@ -1432,6 +1435,33 @@ mod validation_tests {
                 .unwrap_err()
                 .starts_with("unknown evidence field: ")
         );
+    }
+    #[test]
+    fn markup_characters_are_tolerated_but_cannot_make_empty_quotes() {
+        let body = "- *0 external Cargo crates:* Pure Rust `std` only";
+        let story = item(1, "me", Some(body), None);
+        let ok = |q: &str| check(&story, output(q, &[], &[("body", q, "description")]));
+        assert_eq!(ok("0 external Cargo crates: Pure Rust `std` only"), Ok(()));
+        assert_eq!(ok("*0 external Cargo crates: Pure Rust std only"), Ok(()));
+        assert_eq!(ok("0 external Cargo crates: Pure Rust std only"), Ok(()));
+        for empty in ["**", "`", "*`*"] {
+            let e = ok(empty).unwrap_err();
+            assert!(e.starts_with("unsupported story excerpt"), "{e}");
+            let e = check(
+                &story,
+                output("Pure Rust", &[], &[("body", empty, "description")]),
+            )
+            .unwrap_err();
+            assert!(e.starts_with("invented evidence quotation"), "{e}");
+        }
+        let e = ok("0 external Cargo crates: Pure Go only").unwrap_err();
+        assert!(e.starts_with("unsupported story excerpt"), "{e}");
+        let e = check(
+            &story,
+            output("Pure Rust", &[], &[("body", "Pure Go only", "description")]),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("invented evidence quotation"), "{e}");
     }
     #[test]
     fn invented_text_is_rejected_with_bounded_detail() {
