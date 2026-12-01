@@ -107,8 +107,11 @@ fn fold_quote(text: &str) -> String {
     extraction::fold(text).replace(['\u{2013}', '\u{2014}'], "-")
 }
 /// URL fields can carry mojibake control characters a model cannot reproduce.
+/// Whitespace (newlines, tabs) is kept: URL support tokenizes on it.
 fn strip_controls(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect()
 }
 fn strip_url_noise(text: &str) -> String {
     text.chars()
@@ -1354,6 +1357,40 @@ mod validation_tests {
         assert!(
             error.starts_with("invented evidence quotation: evidence[1] source 1 field \"url\"")
         );
+    }
+    #[test]
+    fn url_ending_a_line_does_not_fuse_with_next_word() {
+        for sep in ["\n", "\n\n", "<p>", "\t"] {
+            let body = format!("Source: https://github.com/a/b{sep}- Watch: demo");
+            let story = item(1, "me", Some(&body), None);
+            let out = output(
+                "Source: https://github.com/a/b",
+                &["https://github.com/a/b"],
+                &[
+                    ("body", "Source: https://github.com/a/b", "description"),
+                    ("body", "https://github.com/a/b", "urls"),
+                ],
+            );
+            assert_eq!(check(&story, out), Ok(()), "separator {sep:?}");
+        }
+    }
+    #[test]
+    fn scheme_less_url_ending_a_line_validates() {
+        let story = item(
+            1,
+            "me",
+            Some("It saves on costs.\ngithub.com/a/b\nMore text"),
+            None,
+        );
+        let out = output(
+            "It saves on costs.\ngithub.com/a/b",
+            &["github.com/a/b"],
+            &[
+                ("body", "It saves on costs.\ngithub.com/a/b", "description"),
+                ("body", "github.com/a/b", "urls"),
+            ],
+        );
+        assert_eq!(check(&story, out), Ok(()));
     }
     #[test]
     fn scheme_less_project_url_is_normalized_and_still_needs_support() {
