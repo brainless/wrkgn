@@ -149,6 +149,7 @@ impl ShowExtraction {
     /// duplicates removed; provenance is still validated afterwards) and
     /// `supports` names are mapped to the canonical field names; unknown
     /// names are dropped, and records left with no support are pruned.
+    /// Unsupported `categories` and `audience_labels` are then cleared.
     pub fn normalize(&mut self) {
         let Some(project) = &mut self.project else {
             return;
@@ -181,6 +182,21 @@ impl ShowExtraction {
         // cannot be public evidence or builder authorization (which needs a
         // `builders` support), and fields still need real support in validate.
         project.evidence.retain(|e| !e.supports.is_empty());
+        // Categories and audience labels are optional classification labels:
+        // without any supporting evidence they are dropped (empty means
+        // none/unknown) rather than failing the story. Supported labels stay.
+        let supports = |field: &str| {
+            project
+                .evidence
+                .iter()
+                .any(|e| e.supports.iter().any(|f| f == field))
+        };
+        if !supports("categories") {
+            project.mention.categories.clear();
+        }
+        if !supports("audience_labels") {
+            project.mention.audience_labels.clear();
+        }
     }
 }
 pub fn validate(
@@ -1439,6 +1455,66 @@ mod validation_tests {
         let unknown = output("Try", &[], &[("body", "Try", "colour")]);
         assert_eq!(
             check(&story, unknown),
+            Err("missing evidence for: description".into())
+        );
+    }
+    fn labelled(
+        categories: serde_json::Value,
+        audiences: serde_json::Value,
+        supports: &[&str],
+    ) -> ShowExtraction {
+        serde_json::from_value(json!({"project": {
+            "mention": {"source_item_id": 1, "name": null, "urls": [], "description": "d",
+                "problem": null, "audience": null, "categories": categories,
+                "audience_labels": audiences, "builders": [], "source_excerpt": "Try"},
+            "evidence": supports.iter().map(|s| json!({
+                "source_item_id": 1, "source_field": "body", "value": "Try",
+                "supports": [s], "authorization_source_item_id": null})).collect::<Vec<_>>()
+        }, "no_project_reason": null}))
+        .unwrap()
+    }
+    #[test]
+    fn unsupported_categories_and_audience_labels_are_cleared() {
+        let story = item(1, "me", Some("Try rediwm.redios.org today"), None);
+        let mut out = labelled(
+            json!(["developer-tools"]),
+            json!(["developers"]),
+            &["description"],
+        );
+        out.normalize();
+        let m = &out.project.as_ref().unwrap().mention;
+        assert!(m.categories.is_empty() && m.audience_labels.is_empty());
+        assert_eq!(check(&story, out), Ok(()));
+        // Only the unsupported label list is cleared.
+        let mut out = labelled(
+            json!(["developer-tools"]),
+            json!(["developers"]),
+            &["description", "audience_labels"],
+        );
+        out.normalize();
+        let m = &out.project.as_ref().unwrap().mention;
+        assert!(m.categories.is_empty() && m.audience_labels.len() == 1);
+        assert_eq!(check(&story, out), Ok(()));
+    }
+    #[test]
+    fn supported_categories_are_kept() {
+        let story = item(1, "me", Some("Try rediwm.redios.org today"), None);
+        let mut out = labelled(
+            json!(["developer-tools"]),
+            json!(["developers"]),
+            &["description", "categories", "audience_labels"],
+        );
+        out.normalize();
+        let m = &out.project.as_ref().unwrap().mention;
+        assert!(m.categories.len() == 1 && m.audience_labels.len() == 1);
+        assert_eq!(check(&story, out), Ok(()));
+    }
+    #[test]
+    fn unsupported_description_still_fails_with_labels_present() {
+        let story = item(1, "me", Some("Try rediwm.redios.org today"), None);
+        let out = labelled(json!(["developer-tools"]), json!([]), &["categories"]);
+        assert_eq!(
+            check(&story, out),
             Err("missing evidence for: description".into())
         );
     }
