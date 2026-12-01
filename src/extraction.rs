@@ -238,7 +238,7 @@ fn make_batch(items: &[InputItem<'_>], ids: &BTreeSet<i64>) -> Batch {
 
 /// Collapses whitespace and straightens curly quotes so that model quotations
 /// compare against the source regardless of layout and typography.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -449,7 +449,7 @@ pub(crate) fn url_supported_by_text(url: &str, texts: &[String]) -> bool {
 }
 
 /// Keep private failure rows useful without storing arbitrarily large model fields.
-fn diagnostic_value(value: &str) -> String {
+pub(crate) fn diagnostic_value(value: &str) -> String {
     let short: String = value.chars().take(120).collect();
     let suffix = if value.chars().count() > 120 {
         "…"
@@ -462,7 +462,7 @@ fn diagnostic_value(value: &str) -> String {
         suffix
     )
 }
-fn diagnostic_url(value: &str) -> String {
+pub(crate) fn diagnostic_url(value: &str) -> String {
     let without_query = value.split(['?', '#']).next().unwrap_or(value);
     let safe = if let Some((scheme, rest)) = without_query.split_once("://") {
         if let Some((authority, path)) = rest.split_once('/') {

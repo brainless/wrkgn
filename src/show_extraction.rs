@@ -72,6 +72,94 @@ fn token(text: &str, name: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .any(|v| v == name)
 }
+/// Every label `validate` can start an error with. Details follow a `: `.
+/// `processing::validation_failure_kind` uses these to group failures and to
+/// keep rejected text from being mistaken for a provider error.
+pub const VALIDATION_LABELS: [&str; 19] = [
+    "zero-project output requires a reason",
+    "invalid story anchor or empty project fields",
+    "invalid classifications",
+    "missing story",
+    "missing submitter",
+    "unsupported story excerpt",
+    "evidence outside usable input",
+    "comment evidence must use body",
+    "source field unavailable",
+    "invented evidence quotation",
+    "evidence author unknown",
+    "unauthorized evidence author",
+    "missing submitter builder authorization evidence",
+    "unexpected authorization dependency",
+    "unknown evidence field",
+    "missing evidence for",
+    "invalid URL",
+    "unsupported project URL",
+    "unsupported additional builder",
+];
+/// Error text: the stable label plus a short, bounded diagnostic.
+fn rejected(label: &str, detail: impl std::fmt::Display) -> String {
+    format!("{label}: {detail}")
+}
+/// Comparison form for model quotations: whitespace collapsed, curly quotes
+/// straightened (as monthly `fold`) and en/em dashes made hyphens. Monthly
+/// keeps its own stricter `fold`.
+fn fold_quote(text: &str) -> String {
+    extraction::fold(text).replace(['\u{2013}', '\u{2014}'], "-")
+}
+/// URL fields can carry mojibake control characters a model cannot reproduce.
+fn strip_controls(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+fn strip_url_noise(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect()
+}
+/// Obvious singular/plural or phrasing variants of the `supports` field names.
+fn canonical_support(field: &str) -> String {
+    let lower = field.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "url" | "link" | "links" => "urls",
+        "builder" => "builders",
+        "category" => "categories",
+        "audience_label" => "audience_labels",
+        _ => return lower,
+    }
+    .into()
+}
+impl ShowExtraction {
+    /// Repairs safe model artifacts before validation: project URLs are
+    /// normalized as in monthly extraction (invalid optional URLs are dropped,
+    /// duplicates removed; provenance is still validated afterwards) and
+    /// `supports` names are mapped to the canonical field names.
+    pub fn normalize(&mut self) {
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        let mut kept: Vec<String> = Vec::new();
+        for url in project
+            .mention
+            .urls
+            .iter()
+            .filter_map(|u| extraction::normalize_url(u))
+        {
+            if !kept.contains(&url) {
+                kept.push(url);
+            }
+        }
+        project.mention.urls = kept;
+        for evidence in &mut project.evidence {
+            let mut mapped: Vec<String> = Vec::new();
+            for field in &evidence.supports {
+                let field = canonical_support(field);
+                if !mapped.contains(&field) {
+                    mapped.push(field);
+                }
+            }
+            evidence.supports = mapped;
+        }
+    }
+}
 pub fn validate(
     output: &ShowExtraction,
     story: i64,
@@ -105,39 +193,62 @@ pub fn validate(
     }
     let anchor = sources.get(&story).ok_or("missing story")?;
     let author = anchor.source.author.as_deref().ok_or("missing submitter")?;
-    if !["title", "body"]
-        .iter()
-        .filter_map(|f| text(anchor, f))
-        .any(|s| !m.source_excerpt.trim().is_empty() && s.contains(&m.source_excerpt))
+    let excerpt = fold_quote(&m.source_excerpt);
+    if excerpt.is_empty()
+        || !["title", "body"]
+            .iter()
+            .filter_map(|f| text(anchor, f))
+            .any(|s| fold_quote(&s).contains(&excerpt))
     {
-        return Err("unsupported story excerpt".into());
+        return Err(rejected(
+            "unsupported story excerpt",
+            format!(
+                "source {story}: {}",
+                extraction::diagnostic_value(&m.source_excerpt)
+            ),
+        ));
     }
     let mut supported = BTreeSet::new();
-    for e in &project.evidence {
+    for (index, e) in project.evidence.iter().enumerate() {
+        let at = format!(
+            "evidence[{index}] source {} field {}",
+            e.source_item_id,
+            extraction::diagnostic_value(&e.source_field)
+        );
         let source = sources
             .get(&e.source_item_id)
             .filter(|_| usable.contains(&e.source_item_id))
-            .ok_or("evidence outside usable input")?;
+            .ok_or_else(|| rejected("evidence outside usable input", &at))?;
         if e.source_field != "body" && e.source_item_id != story {
-            return Err("comment evidence must use body".into());
+            return Err(rejected("comment evidence must use body", &at));
         }
-        let value = text(source, &e.source_field).ok_or("source field unavailable")?;
-        if e.value.trim().is_empty()
-            || (e.source_field == "url" && value != e.value)
-            || !value.contains(&e.value)
-        {
-            return Err("invented evidence quotation".into());
+        let value = text(source, &e.source_field)
+            .ok_or_else(|| rejected("source field unavailable", &at))?;
+        let quoted = if e.value.trim().is_empty() {
+            false
+        } else if e.source_field == "url" {
+            // Exact, apart from whitespace and control characters (mojibake).
+            let wanted = strip_url_noise(&e.value);
+            !wanted.is_empty() && wanted == strip_url_noise(&value)
+        } else {
+            fold_quote(&value).contains(&fold_quote(&e.value))
+        };
+        if !quoted {
+            return Err(rejected(
+                "invented evidence quotation",
+                format!("{at}: {}", extraction::diagnostic_value(&e.value)),
+            ));
         }
         if source.source.author.as_deref() != Some(author) {
             let name = source
                 .source
                 .author
                 .as_deref()
-                .ok_or("evidence author unknown")?;
+                .ok_or_else(|| rejected("evidence author unknown", &at))?;
             let auth = e
                 .authorization_source_item_id
                 .and_then(|id| sources.get(&id).filter(|_| usable.contains(&id)))
-                .ok_or("unauthorized evidence author")?;
+                .ok_or_else(|| rejected("unauthorized evidence author", &at))?;
             let auth_text = text(auth, "body").unwrap_or_default();
             if auth.source.author.as_deref() != Some(author)
                 || !m.builders.iter().any(|b| b == name)
@@ -148,10 +259,13 @@ pub fn validate(
                         && token(&v.value, name)
                 })
             {
-                return Err("missing submitter builder authorization evidence".into());
+                return Err(rejected(
+                    "missing submitter builder authorization evidence",
+                    &at,
+                ));
             }
         } else if e.authorization_source_item_id.is_some() {
-            return Err("unexpected authorization dependency".into());
+            return Err(rejected("unexpected authorization dependency", &at));
         }
         for field in &e.supports {
             if ![
@@ -166,7 +280,10 @@ pub fn validate(
             ]
             .contains(&field.as_str())
             {
-                return Err("unknown evidence field".into());
+                return Err(rejected(
+                    "unknown evidence field",
+                    format!("{at}: {}", extraction::diagnostic_value(field)),
+                ));
             }
             supported.insert(field.as_str());
         }
@@ -182,7 +299,7 @@ pub fn validate(
         ("builders", !m.builders.is_empty()),
     ] {
         if required && !supported.contains(field) {
-            return Err(format!("missing evidence for {field}"));
+            return Err(rejected("missing evidence for", field));
         }
     }
     let url_evidence: Vec<_> = project
@@ -190,13 +307,18 @@ pub fn validate(
         .iter()
         .filter(|e| e.supports.iter().any(|f| f == "urls"))
         .collect();
-    let url_excerpts: Vec<_> = url_evidence.iter().map(|e| e.value.clone()).collect();
+    let url_excerpts: Vec<_> = url_evidence
+        .iter()
+        .map(|e| strip_controls(&e.value))
+        .collect();
     let url_sources: Vec<_> = url_evidence
         .iter()
         .filter_map(|e| text(sources[&e.source_item_id], &e.source_field))
+        .map(|t| strip_controls(&t))
         .collect();
     for url in &m.urls {
-        let parsed = url::Url::parse(url).map_err(|_| "invalid URL")?;
+        let parsed = url::Url::parse(url)
+            .map_err(|_| rejected("invalid URL", extraction::diagnostic_url(url)))?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
             || !extraction::url_supported_by_text(url, &url_excerpts)
@@ -204,7 +326,10 @@ pub fn validate(
             // support in the complete source field as well as its excerpt.
             || !extraction::url_supported_by_text(url, &url_sources)
         {
-            return Err("unsupported project URL".into());
+            return Err(rejected(
+                "unsupported project URL",
+                extraction::diagnostic_url(url),
+            ));
         }
     }
     let mut builders = BTreeSet::new();
@@ -221,7 +346,10 @@ pub fn validate(
                     && token(&e.value, builder)
             })
         {
-            return Err("unsupported additional builder".into());
+            return Err(rejected(
+                "unsupported additional builder",
+                extraction::diagnostic_value(builder),
+            ));
         }
     }
     Ok(())
@@ -646,7 +774,8 @@ impl Job {
                     Ok(Some(cached)) => {
                         let output = serde_json::from_str::<ShowExtraction>(&cached)
                             .map_err(|e| e.to_string())
-                            .and_then(|output| {
+                            .and_then(|mut output| {
+                                output.normalize();
                                 validate(&output, self.thread, &sources, &unit.ids)?;
                                 Ok(output)
                             });
@@ -792,25 +921,28 @@ impl Job {
         // the local validation correction budget; provider failures remain
         // under the separate retry/cooldown policy and fail immediately.
         let (error, local) = match result {
-            Ok(output) => match validate(&output, self.thread, &sources, &active.unit.ids) {
-                Ok(()) => {
-                    let saved = serde_json::to_string(&output)
-                        .map_err(|e| e.to_string())
-                        .and_then(|json| {
-                            conn.execute(
-                                "INSERT OR REPLACE INTO show_chunk_cache VALUES(?1,?2,?3)",
-                                params![self.thread, active.unit.key, json],
-                            )
+            Ok(mut output) => {
+                output.normalize();
+                match validate(&output, self.thread, &sources, &active.unit.ids) {
+                    Ok(()) => {
+                        let saved = serde_json::to_string(&output)
                             .map_err(|e| e.to_string())
-                        });
-                    match saved {
-                        Ok(_) => self.accept(active.unit, output),
-                        Err(error) => self.fail(error),
+                            .and_then(|json| {
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO show_chunk_cache VALUES(?1,?2,?3)",
+                                    params![self.thread, active.unit.key, json],
+                                )
+                                .map_err(|e| e.to_string())
+                            });
+                        match saved {
+                            Ok(_) => self.accept(active.unit, output),
+                            Err(error) => self.fail(error),
+                        }
+                        return;
                     }
-                    return;
+                    Err(error) => (error, true),
                 }
-                Err(error) => (error, true),
-            },
+            }
             Err(error) if processing::validation_failure_kind(&error).is_some() => (error, false),
             Err(error) => return self.fail(error),
         };
@@ -1132,5 +1264,174 @@ mod project_decoding_tests {
             v.as_object_mut().unwrap().remove("title");
         }
         assert_eq!(got, want);
+    }
+}
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use serde_json::json;
+    fn item(id: i64, author: &str, body: Option<&str>, url: Option<&str>) -> StoredSourceItem {
+        StoredSourceItem {
+            source: crate::store::SourceItem {
+                item_id: id,
+                thread_id: 1,
+                parent_id: None,
+                sibling_position: 0,
+                author: Some(author.into()),
+                created_at: Some(1),
+                body: body.map(str::to_string),
+                raw_payload: json!({"title": "Show HN: Thing", "url": url}),
+                deleted: false,
+                dead: false,
+            },
+            content_fingerprint: String::new(),
+            first_collected_at: 0,
+            last_fetched_at: 0,
+            revision: 1,
+            last_run_id: 1,
+            present_in_tree: true,
+        }
+    }
+    fn output(excerpt: &str, urls: &[&str], evidence: &[(&str, &str, &str)]) -> ShowExtraction {
+        serde_json::from_value(json!({"project": {
+            "mention": {"source_item_id": 1, "name": null, "urls": urls, "description": "d",
+                "problem": null, "audience": null, "categories": [], "audience_labels": [],
+                "builders": [], "source_excerpt": excerpt},
+            "evidence": evidence.iter().map(|(field, value, supports)| json!({
+                "source_item_id": 1, "source_field": field, "value": value,
+                "supports": [supports], "authorization_source_item_id": null})).collect::<Vec<_>>()
+        }, "no_project_reason": null}))
+        .unwrap()
+    }
+    fn check(story: &StoredSourceItem, mut out: ShowExtraction) -> Result<(), String> {
+        out.normalize();
+        let sources = BTreeMap::from([(1, story)]);
+        validate(&out, 1, &sources, &BTreeSet::from([1]))
+    }
+    const BODY: &str = "It's a tool that wraps\nlines mid-sentence and\n\nadds a \u{201c}quoted\u{201d} bit \u{2014} really.";
+    #[test]
+    fn wrapped_body_matches_reflowed_quote() {
+        let story = item(1, "me", Some(BODY), None);
+        let out = output(
+            "tool that wraps lines mid-sentence and adds a \"quoted\" bit - really.",
+            &[],
+            &[("body", "wraps lines mid-sentence and adds", "description")],
+        );
+        assert_eq!(check(&story, out), Ok(()));
+    }
+    #[test]
+    fn curly_apostrophe_matches_straight() {
+        let story = item(1, "me", Some("It\u{2019}s a tool"), None);
+        let out = output(
+            "It's a tool",
+            &[],
+            &[("body", "It's a tool", "description")],
+        );
+        assert_eq!(check(&story, out), Ok(()));
+    }
+    #[test]
+    fn url_evidence_ignores_control_characters() {
+        let url = "https://example.com/a\u{e2}\u{80}\u{94}b";
+        let story = item(1, "me", Some("hello world"), Some(url));
+        let out = output(
+            "hello world",
+            &["https://example.com/a\u{e2}b"],
+            &[
+                ("body", "hello world", "description"),
+                ("url", "https://example.com/a\u{e2}b", "urls"),
+            ],
+        );
+        assert_eq!(check(&story, out), Ok(()));
+        let wrong = output(
+            "hello world",
+            &[],
+            &[
+                ("body", "hello world", "description"),
+                ("url", "https://example.com/other", "urls"),
+            ],
+        );
+        let error = check(&story, wrong).unwrap_err();
+        assert!(
+            error.starts_with("invented evidence quotation: evidence[1] source 1 field \"url\"")
+        );
+    }
+    #[test]
+    fn scheme_less_project_url_is_normalized_and_still_needs_support() {
+        let story = item(1, "me", Some("Try rediwm.redios.org today"), None);
+        let ev = [
+            ("body", "Try rediwm.redios.org today", "description"),
+            ("body", "rediwm.redios.org", "urls"),
+        ];
+        let out = output("Try rediwm.redios.org today", &["rediwm.redios.org"], &ev);
+        assert_eq!(check(&story, out), Ok(()));
+        let other = output("Try rediwm.redios.org today", &["other.example.org"], &ev);
+        assert!(
+            check(&story, other)
+                .unwrap_err()
+                .starts_with("unsupported project URL")
+        );
+        // An unusable optional URL is dropped, as in monthly extraction.
+        let mut junk = output("Try rediwm.redios.org today", &["not a url://"], &ev);
+        junk.normalize();
+        assert!(junk.project.unwrap().mention.urls.is_empty());
+    }
+    #[test]
+    fn supports_synonyms_are_mapped() {
+        let story = item(1, "me", Some("Try rediwm.redios.org today"), None);
+        let mut out = output(
+            "Try rediwm.redios.org today",
+            &["https://rediwm.redios.org"],
+            &[
+                ("body", "Try rediwm.redios.org today", "description"),
+                ("body", "rediwm.redios.org", "url"),
+            ],
+        );
+        out.normalize();
+        assert_eq!(out.project.as_ref().unwrap().evidence[1].supports, ["urls"]);
+        assert_eq!(check(&story, out), Ok(()));
+        let unknown = output("Try", &[], &[("body", "Try", "colour")]);
+        assert!(
+            check(&story, unknown)
+                .unwrap_err()
+                .starts_with("unknown evidence field: ")
+        );
+    }
+    #[test]
+    fn invented_text_is_rejected_with_bounded_detail() {
+        let story = item(1, "me", Some(BODY), None);
+        let fake = "x".repeat(500);
+        let error = check(
+            &story,
+            output(&fake, &[], &[("body", "nope", "description")]),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("unsupported story excerpt: source 1: \""));
+        assert!(error.chars().count() < 200, "{error}");
+        let error = check(
+            &story,
+            output(
+                "tool that wraps",
+                &[],
+                &[("body", "invented words", "description")],
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "invented evidence quotation: evidence[0] source 1 field \"body\": \"invented words\""
+        );
+        assert_eq!(
+            processing::validation_failure_kind(&format!("Show HN validation: {error}")),
+            Some("invented evidence quotation")
+        );
+    }
+    #[test]
+    fn correction_prompt_carries_field_detail() {
+        let error =
+            "invented evidence quotation: evidence[1] source 123 field \"body\": \"made up\"";
+        let prompt = correction_prompt("ORIGINAL", error);
+        assert!(prompt.starts_with("ORIGINAL"));
+        assert!(prompt.contains("evidence[1] source 123"));
+        assert!(prompt.contains("made up"));
     }
 }

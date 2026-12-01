@@ -279,6 +279,15 @@ pub(crate) fn parse_suggested_delay(error: &str) -> Option<Duration> {
     (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds.min(60.0)))
 }
 pub(crate) fn validation_failure_kind(error: &str) -> Option<&'static str> {
+    // Show HN validation errors are `label: bounded detail`, optionally behind
+    // the prefix added when corrections are exhausted.
+    let show = error.strip_prefix("Show HN validation: ").unwrap_or(error);
+    if let Some(kind) = crate::show_extraction::VALIDATION_LABELS
+        .into_iter()
+        .find(|kind| show.starts_with(kind))
+    {
+        return Some(kind);
+    }
     [
         "structured output does not match the requested type",
         "the model returned no structured output",
