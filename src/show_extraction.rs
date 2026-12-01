@@ -121,6 +121,16 @@ fn strip_url_noise(text: &str) -> String {
         .filter(|c| !c.is_control() && !c.is_whitespace())
         .collect()
 }
+const SUPPORT_FIELDS: [&str; 8] = [
+    "name",
+    "urls",
+    "description",
+    "problem",
+    "audience",
+    "categories",
+    "audience_labels",
+    "builders",
+];
 /// Obvious singular/plural or phrasing variants of the `supports` field names.
 fn canonical_support(field: &str) -> String {
     let lower = field.trim().to_ascii_lowercase();
@@ -137,7 +147,8 @@ impl ShowExtraction {
     /// Repairs safe model artifacts before validation: project URLs are
     /// normalized as in monthly extraction (invalid optional URLs are dropped,
     /// duplicates removed; provenance is still validated afterwards) and
-    /// `supports` names are mapped to the canonical field names.
+    /// `supports` names are mapped to the canonical field names; unknown
+    /// names are dropped, and records left with no support are pruned.
     pub fn normalize(&mut self) {
         let Some(project) = &mut self.project else {
             return;
@@ -162,8 +173,14 @@ impl ShowExtraction {
                     mapped.push(field);
                 }
             }
+            mapped.retain(|f| SUPPORT_FIELDS.contains(&f.as_str()));
             evidence.supports = mapped;
         }
+        // A record left supporting nothing (models sometimes list a mention
+        // field such as `source_excerpt`) is pruned: it backs no field, so it
+        // cannot be public evidence or builder authorization (which needs a
+        // `builders` support), and fields still need real support in validate.
+        project.evidence.retain(|e| !e.supports.is_empty());
     }
 }
 pub fn validate(
@@ -274,18 +291,7 @@ pub fn validate(
             return Err(rejected("unexpected authorization dependency", &at));
         }
         for field in &e.supports {
-            if ![
-                "name",
-                "urls",
-                "description",
-                "problem",
-                "audience",
-                "categories",
-                "audience_labels",
-                "builders",
-            ]
-            .contains(&field.as_str())
-            {
+            if !SUPPORT_FIELDS.contains(&field.as_str()) {
                 return Err(rejected(
                     "unknown evidence field",
                     format!("{at}: {}", extraction::diagnostic_value(field)),
@@ -1429,12 +1435,45 @@ mod validation_tests {
         out.normalize();
         assert_eq!(out.project.as_ref().unwrap().evidence[1].supports, ["urls"]);
         assert_eq!(check(&story, out), Ok(()));
+        // An unknown name that was the only support leaves the field unsupported.
         let unknown = output("Try", &[], &[("body", "Try", "colour")]);
-        assert!(
-            check(&story, unknown)
-                .unwrap_err()
-                .starts_with("unknown evidence field: ")
+        assert_eq!(
+            check(&story, unknown),
+            Err("missing evidence for: description".into())
         );
+    }
+    fn two_evidence(first: serde_json::Value) -> ShowExtraction {
+        serde_json::from_value(json!({"project": {
+            "mention": {"source_item_id": 1, "name": null, "urls": [], "description": "d",
+                "problem": null, "audience": null, "categories": [], "audience_labels": [],
+                "builders": [], "source_excerpt": "Try"},
+            "evidence": [{"source_item_id": 1, "source_field": "body", "value": "Try",
+                "supports": first, "authorization_source_item_id": null},
+                {"source_item_id": 1, "source_field": "body", "value": "Try",
+                "supports": ["description"], "authorization_source_item_id": null}]
+        }, "no_project_reason": null}))
+        .unwrap()
+    }
+    #[test]
+    fn unknown_supports_are_dropped_and_empty_records_pruned() {
+        let story = item(1, "me", Some("Try rediwm.redios.org today"), None);
+        let mut out = two_evidence(json!(["source_excerpt", "description"]));
+        out.normalize();
+        let ev = &out.project.as_ref().unwrap().evidence;
+        assert_eq!(
+            (ev.len(), ev[0].supports.clone()),
+            (2, vec!["description".to_string()])
+        );
+        assert_eq!(check(&story, out), Ok(()));
+        let mut out = two_evidence(json!(["source_excerpt"]));
+        out.normalize();
+        assert_eq!(out.project.as_ref().unwrap().evidence.len(), 1);
+        assert_eq!(check(&story, out), Ok(()));
+        // The defensive check still rejects unknown names that bypass normalize.
+        let raw = two_evidence(json!(["source_excerpt"]));
+        let sources = BTreeMap::from([(1, &story)]);
+        let e = validate(&raw, 1, &sources, &BTreeSet::from([1])).unwrap_err();
+        assert!(e.starts_with("unknown evidence field: "), "{e}");
     }
     #[test]
     fn markup_characters_are_tolerated_but_cannot_make_empty_quotes() {
