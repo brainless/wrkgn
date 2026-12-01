@@ -122,7 +122,7 @@ fn token(text: &str, name: &str) -> bool {
 /// Every label `validate` can start an error with. Details follow a `: `.
 /// `processing::validation_failure_kind` uses these to group failures and to
 /// keep rejected text from being mistaken for a provider error.
-pub const VALIDATION_LABELS: [&str; 19] = [
+pub const VALIDATION_LABELS: [&str; 20] = [
     "zero-project output requires a reason",
     "invalid story anchor or empty project fields",
     "invalid classifications",
@@ -142,7 +142,73 @@ pub const VALIDATION_LABELS: [&str; 19] = [
     "invalid URL",
     "unsupported project URL",
     "unsupported additional builder",
+    "consolidation invented evidence",
 ];
+/// Maps each evidence record of a consolidated output back to a record of
+/// the chunk outputs it merges, so consolidation can only reuse validated
+/// evidence. A record matches when source item and field are equal and its
+/// quotation equals the input's (or, outside `url`, is a substring of it)
+/// after `fold_quote` (`url`: after `strip_url_noise`); the input's verbatim
+/// value then replaces the output's. `supports` and the authorization source
+/// may differ: the model legitimately merges supports across chunks, and
+/// `validate` runs afterwards on the result and still checks every quotation
+/// against the source and every supported field's backing, so a changed
+/// `supports` cannot admit unsupported content. No-op for chunk units.
+fn canonicalize_consolidated(
+    output: &mut ShowExtraction,
+    inputs: &[ShowExtraction],
+) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let Some(project) = output.project.as_mut() else {
+        return Ok(());
+    };
+    let known: Vec<&ShowEvidence> = inputs
+        .iter()
+        .filter_map(|v| v.project.as_ref())
+        .flat_map(|p| &p.evidence)
+        .collect();
+    for (index, e) in project.evidence.iter_mut().enumerate() {
+        let same = |k: &&&ShowEvidence| {
+            k.source_item_id == e.source_item_id && k.source_field == e.source_field
+        };
+        let found = if e.source_field == "url" {
+            let wanted = strip_url_noise(&e.value);
+            known
+                .iter()
+                .filter(same)
+                .find(|k| !wanted.is_empty() && strip_url_noise(&k.value) == wanted)
+        } else {
+            let wanted = fold_quote(&e.value);
+            known
+                .iter()
+                .filter(same)
+                .find(|k| !wanted.is_empty() && fold_quote(&k.value) == wanted)
+                .or_else(|| {
+                    known
+                        .iter()
+                        .filter(same)
+                        .find(|k| !wanted.is_empty() && fold_quote(&k.value).contains(&wanted))
+                })
+        };
+        match found {
+            Some(k) => e.value = k.value.clone(),
+            None => {
+                return Err(rejected(
+                    "consolidation invented evidence",
+                    format!(
+                        "evidence[{index}] source {} field {}: {}",
+                        e.source_item_id,
+                        extraction::diagnostic_value(&e.source_field),
+                        extraction::diagnostic_value(&e.value)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 /// Error text: the stable label plus a short, bounded diagnostic.
 fn rejected(label: &str, detail: impl std::fmt::Display) -> String {
     format!("{label}: {detail}")
@@ -851,6 +917,7 @@ impl Job {
                             .map_err(|e| e.to_string())
                             .and_then(|mut output| {
                                 output.normalize();
+                                canonicalize_consolidated(&mut output, &unit.inputs)?;
                                 validate(&output, self.thread, &sources, &unit.ids)?;
                                 Ok(output)
                             });
@@ -956,21 +1023,6 @@ impl Job {
                 self.chunks_done += 1;
             }
             Stage::Merge { next, position, .. } => {
-                if let Some(p) = &output.project {
-                    for e in &p.evidence {
-                        let serialized = serde_json::to_string(e).unwrap();
-                        if !unit
-                            .inputs
-                            .iter()
-                            .filter_map(|v| v.project.as_ref())
-                            .flat_map(|p| &p.evidence)
-                            .any(|v| serde_json::to_string(v).unwrap() == serialized)
-                        {
-                            self.fail("consolidation invented evidence".into());
-                            return;
-                        }
-                    }
-                }
                 next.push((output, unit.dependencies));
                 *position += 2;
             }
@@ -998,7 +1050,9 @@ impl Job {
         let (error, local) = match result {
             Ok(mut output) => {
                 output.normalize();
-                match validate(&output, self.thread, &sources, &active.unit.ids) {
+                match canonicalize_consolidated(&mut output, &active.unit.inputs)
+                    .and_then(|()| validate(&output, self.thread, &sources, &active.unit.ids))
+                {
                     Ok(()) => {
                         let saved = serde_json::to_string(&output)
                             .map_err(|e| e.to_string())
@@ -1684,6 +1738,73 @@ mod validation_tests {
             processing::validation_failure_kind(&format!("Show HN validation: {error}")),
             Some("invented evidence quotation")
         );
+    }
+    fn consolidation_fixture(evidence: serde_json::Value) -> ShowExtraction {
+        serde_json::from_value(json!({"project": {
+            "mention": {"source_item_id": 1, "name": "A", "urls": [], "description": "d",
+                "problem": null, "audience": null, "categories": [], "audience_labels": [],
+                "builders": [], "source_excerpt": "x"},
+            "evidence": evidence}, "no_project_reason": null}))
+        .unwrap()
+    }
+    fn record(value: &str, supports: &[&str]) -> serde_json::Value {
+        json!({"source_item_id": 1, "source_field": "body", "value": value,
+            "supports": supports, "authorization_source_item_id": null})
+    }
+    #[test]
+    fn consolidation_canonicalizes_reflowed_and_curly_quotes() {
+        let inputs = [consolidation_fixture(json!([record(
+            "It\u{2019}s a tool that\nwraps lines",
+            &["description"]
+        )]))];
+        let mut out = consolidation_fixture(json!([record(
+            "It's a  tool that wraps lines",
+            &["description"]
+        )]));
+        canonicalize_consolidated(&mut out, &inputs).unwrap();
+        assert_eq!(
+            out.project.unwrap().evidence[0].value,
+            "It\u{2019}s a tool that\nwraps lines"
+        );
+        // A folded substring of an input quotation maps to that quotation.
+        let mut part = consolidation_fixture(json!([record("tool that wraps", &["name"])]));
+        canonicalize_consolidated(&mut part, &inputs).unwrap();
+        assert_eq!(
+            part.project.unwrap().evidence[0].value,
+            "It\u{2019}s a tool that\nwraps lines"
+        );
+    }
+    #[test]
+    fn consolidation_accepts_merged_or_changed_supports() {
+        let inputs = [
+            consolidation_fixture(json!([record("alpha beta", &["name"])])),
+            consolidation_fixture(json!([record("alpha beta", &["description"])])),
+        ];
+        let mut out = consolidation_fixture(json!([record("alpha beta", &["name", "problem"])]));
+        assert_eq!(canonicalize_consolidated(&mut out, &inputs), Ok(()));
+    }
+    #[test]
+    fn consolidation_rejects_invented_evidence_with_detail() {
+        let inputs = [consolidation_fixture(json!([record(
+            "alpha beta",
+            &["name"]
+        )]))];
+        let mut other_item = consolidation_fixture(json!([record("alpha beta", &["name"])]));
+        other_item.project.as_mut().unwrap().evidence[0].source_item_id = 2;
+        let mut out = consolidation_fixture(json!([
+            record("alpha beta", &["name"]),
+            record("never said", &["name"])
+        ]));
+        let error = canonicalize_consolidated(&mut out, &inputs).unwrap_err();
+        assert_eq!(
+            error,
+            "consolidation invented evidence: evidence[1] source 1 field \"body\": \"never said\""
+        );
+        assert_eq!(
+            processing::validation_failure_kind(&format!("Show HN validation: {error}")),
+            Some("consolidation invented evidence")
+        );
+        assert!(canonicalize_consolidated(&mut other_item, &inputs).is_err());
     }
     #[test]
     fn correction_prompt_carries_field_detail() {

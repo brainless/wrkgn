@@ -337,6 +337,36 @@ fn oversized_tree_chunks_resume_and_consolidate() {
         1
     );
 }
+#[test]
+fn invented_consolidation_evidence_is_corrected_then_reflowed_quote_is_canonicalized() {
+    let (dir, mut store) = setup();
+    Collector::new(BranchApi, CollectionConfig::default())
+        .collect(&mut store, 100)
+        .unwrap();
+    let mut invented = output();
+    invented.project.as_mut().unwrap().evidence[0].value = "Show HN: Zeta".into();
+    let mut reflowed = output();
+    reflowed.project.as_mut().unwrap().evidence[0].value = "Show  HN:\nAlpha".into();
+    // Three chunks, a rejected then corrected first merge, then the second merge.
+    let m = model(vec![
+        Ok(output()),
+        Ok(output()),
+        Ok(output()),
+        Ok(invented),
+        Ok(reflowed),
+        Ok(output()),
+    ]);
+    let report = process_thread(&mut store, 100, &m, false).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.processed, 1);
+    assert_eq!(m.calls.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        db(&dir)
+            .query_row("SELECT count(*) FROM mentions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
 struct MonthlyApi;
 impl HnApi for MonthlyApi {
     fn fetch_item(&self, id: i64) -> Result<Option<Value>, FetchError> {
