@@ -22,7 +22,7 @@ fn migration_persists_nested_source_and_order() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("nested/source.sqlite");
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 9);
+    assert_eq!(store.schema_version().unwrap(), 10);
     let run = store.begin_run(100, 10).unwrap();
     store.upsert_item(run, 11, &item(100, None, 0)).unwrap();
     store
@@ -81,7 +81,7 @@ fn version_one_database_upgrades_without_losing_source() {
     drop(connection);
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 9);
+    assert_eq!(store.schema_version().unwrap(), 10);
     assert_eq!(store.get_run(1).unwrap().unwrap().status, "running");
     assert!(!store.get_run(1).unwrap().unwrap().interrupted);
 }
@@ -109,9 +109,12 @@ fn version_three_upgrade_repairs_missing_failure_table_and_preserves_history() {
         } else {
             connection
                 .execute(
-                    "INSERT INTO processing_failures VALUES (1, 100, 1, 0, 'previous failure')",
+                    "INSERT INTO processing_failures(run_id,root_item_id,item_count,processed_item_count,error) VALUES (1, 100, 1, 0, 'previous failure')",
                     [],
                 )
+                .unwrap();
+            connection
+                .execute_batch("ALTER TABLE processing_failures DROP COLUMN rejected_output")
                 .unwrap();
         }
         connection
@@ -123,7 +126,7 @@ fn version_three_upgrade_repairs_missing_failure_table_and_preserves_history() {
         drop(connection);
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(store.get_item(100).unwrap().unwrap(), source_before);
         assert_eq!(store.get_run(run).unwrap().unwrap().status, "complete");
         drop(store);
@@ -134,7 +137,7 @@ fn version_three_upgrade_repairs_missing_failure_table_and_preserves_history() {
         assert_eq!(failures, if missing_table { 0 } else { 1 });
         connection
             .execute(
-                "INSERT INTO processing_failures VALUES (1, 101, 1, 0, 'new failure')",
+                "INSERT INTO processing_failures(run_id,root_item_id,item_count,processed_item_count,error) VALUES (1, 101, 1, 0, 'new failure')",
                 [],
             )
             .unwrap();
@@ -248,7 +251,7 @@ mod run_tables {
         let directory = tempdir().unwrap();
         let path = directory.path().join("v8.sqlite");
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         drop(store);
         let connection = rusqlite::Connection::open(&path).unwrap();
         for table in ["driver_runs", "coverage_units", "run_queue", "run_errors"] {

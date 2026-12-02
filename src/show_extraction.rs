@@ -692,6 +692,9 @@ pub struct Job {
     active: Option<Active>,
     chunks_done: usize,
     chunks_reported: usize,
+    /// Private snippet of the last rejected model response, stored only when
+    /// the story finally fails local validation or Rig deserialization.
+    rejected: Option<String>,
 }
 
 fn index(group: &ConversationNode) -> (Vec<&StoredSourceItem>, BTreeMap<i64, &StoredSourceItem>) {
@@ -893,6 +896,7 @@ impl Job {
             active: None,
             chunks_done: 0,
             chunks_reported: 0,
+            rejected: None,
         })))
     }
 
@@ -1073,8 +1077,10 @@ impl Job {
         // as a JSON-encoded string) before a ShowExtraction exists. They share
         // the local validation correction budget; provider failures remain
         // under the separate retry/cooldown policy and fail immediately.
+        self.rejected = None;
         let (error, local) = match result {
             Ok(mut output) => {
+                let snapshot = serde_json::to_string(&output).ok();
                 output.normalize();
                 match canonicalize_consolidated(&mut output, &active.unit.inputs)
                     .and_then(|()| validate(&output, self.thread, &sources, &active.unit.ids))
@@ -1095,10 +1101,17 @@ impl Job {
                         }
                         return;
                     }
-                    Err(error) => (error, true),
+                    Err(error) => {
+                        self.rejected = snapshot.as_deref().map(processing::bound_rejected_output);
+                        (error, true)
+                    }
                 }
             }
-            Err(error) if processing::validation_failure_kind(&error).is_some() => (error, false),
+            Err(error) if processing::validation_failure_kind(&error).is_some() => {
+                let (message, rejected) = processing::split_rejected_output(&error);
+                self.rejected = rejected.map(processing::bound_rejected_output);
+                (message.to_string(), false)
+            }
             Err(error) => return self.fail(error),
         };
         if active.corrections < max_corrections {
@@ -1156,7 +1169,7 @@ impl Job {
         }) {
             Ok(()) => report.processed = 1,
             Err(error) => {
-                conn.execute("INSERT INTO processing_failures(run_id,root_item_id,item_count,processed_item_count,error) VALUES(?1,?2,?3,0,?4)",params![run_id,thread,self.item_count as i64,error]).map_err(|e|e.to_string())?;
+                conn.execute("INSERT INTO processing_failures(run_id,root_item_id,item_count,processed_item_count,error,rejected_output) VALUES(?1,?2,?3,0,?4,?5)",params![run_id,thread,self.item_count as i64,error,self.rejected]).map_err(|e|e.to_string())?;
                 report.failed.push((thread, error));
             }
         }

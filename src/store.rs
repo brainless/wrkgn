@@ -15,7 +15,7 @@ pub use runs::{
     UnitState, UnitUpdate,
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 9;
+const LATEST_SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractionMode {
@@ -218,6 +218,12 @@ impl Store {
             let transaction = self.connection.transaction()?;
             transaction.execute_batch(include_str!("../migrations/009_acknowledged_units.sql"))?;
             transaction.pragma_update(None, "user_version", 9)?;
+            transaction.commit()?;
+        }
+        if current < 10 {
+            let transaction = self.connection.transaction()?;
+            transaction.execute_batch(include_str!("../migrations/010_rejected_output.sql"))?;
+            transaction.pragma_update(None, "user_version", 10)?;
             transaction.commit()?;
         }
         Ok(())
