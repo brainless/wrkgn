@@ -53,9 +53,12 @@ struct StandardShowExtraction {
     no_project_reason: Option<String>,
 }
 /// Models sometimes hoist the contents of `project` to the top level. Accept
-/// `{mention, evidence[, no_project_reason]}` as `project: Some(..)`. A
-/// `project` key beside `mention`/`evidence` is ambiguous and rejected, and
-/// unknown fields are rejected in both shapes.
+/// `{mention, evidence[, no_project_reason]}` as `project: Some(..)`, also when
+/// `project` is present but null. A non-null `project` beside top-level
+/// `mention`/`evidence` is ambiguous and rejected unless each top-level field
+/// exactly duplicates the same field inside `project`. Unknown fields are
+/// rejected in every shape. Like the standard shape, a project may carry a
+/// `no_project_reason` (validation ignores it when a project exists).
 impl<'de> Deserialize<'de> for ShowExtraction {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -73,10 +76,33 @@ impl<'de> Deserialize<'de> for ShowExtraction {
         let serde_json::Value::Object(mut map) = value else {
             unreachable!("flattened implies an object");
         };
-        if map.contains_key("project") {
-            return Err(Error::custom(
-                "`project` cannot be combined with top-level `mention` or `evidence`",
-            ));
+        match map.remove("project") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(nested @ serde_json::Value::Object(_)) => {
+                let duplicate = ["mention", "evidence"]
+                    .iter()
+                    .all(|k| map.get(*k).is_none_or(|v| nested.get(*k) == Some(v)));
+                if !duplicate {
+                    return Err(Error::custom(
+                        "`project` cannot be combined with top-level `mention` or `evidence` unless they duplicate it exactly",
+                    ));
+                }
+                map.remove("mention");
+                map.remove("evidence");
+                map.insert("project".into(), nested);
+                let s: StandardShowExtraction =
+                    serde_json::from_value(serde_json::Value::Object(map))
+                        .map_err(Error::custom)?;
+                return Ok(Self {
+                    project: s.project,
+                    no_project_reason: s.no_project_reason,
+                });
+            }
+            Some(_) => {
+                return Err(Error::custom(
+                    "`project` cannot be combined with top-level `mention` or `evidence`",
+                ));
+            }
         }
         let no_project_reason = match map.remove("no_project_reason") {
             None | Some(serde_json::Value::Null) => None,
@@ -1391,6 +1417,38 @@ mod project_decoding_tests {
         assert!(standard.project.is_some());
     }
     #[test]
+    fn null_project_with_flattened_fields_becomes_project() {
+        let mut flat = project();
+        flat["project"] = json!(null);
+        flat["no_project_reason"] = json!("r");
+        let got = parse(flat).unwrap();
+        assert!(got.project.is_some());
+        assert_eq!(got.no_project_reason.as_deref(), Some("r"));
+        let mut unknown = project();
+        unknown["project"] = json!(null);
+        unknown["extra"] = json!(1);
+        assert!(parse(unknown).is_err());
+    }
+    #[test]
+    fn project_with_duplicate_top_level_evidence_accepted_differing_rejected() {
+        let ev = json!([{"source_item_id": 1, "source_field": "body", "value": "q",
+            "supports": ["name"], "authorization_source_item_id": null}]);
+        let mut nested = project();
+        nested["evidence"] = ev.clone();
+        let dup =
+            json!({"project": nested.clone(), "evidence": ev.clone(), "no_project_reason": null});
+        let got = parse(dup).unwrap();
+        assert_eq!(got.project.unwrap().evidence.len(), 1);
+        let differing =
+            json!({"project": nested.clone(), "evidence": [], "no_project_reason": null});
+        assert!(parse(differing).is_err());
+        let mut other = project()["mention"].clone();
+        other["name"] = json!("B");
+        let both = json!({"project": nested.clone(), "mention": other});
+        assert!(parse(both).is_err());
+        assert!(parse(json!({"project": nested, "evidence": ev, "extra": 1})).is_err());
+    }
+    #[test]
     fn standard_and_no_project_shapes_unchanged() {
         let n = parse(json!({"project": null, "no_project_reason": "r"})).unwrap();
         assert!(n.project.is_none());
@@ -1402,6 +1460,9 @@ mod project_decoding_tests {
     fn mixed_and_unknown_top_level_rejected() {
         let mut mixed = project();
         mixed["project"] = project();
+        mixed["evidence"] = json!([]);
+        mixed["project"]["evidence"] = json!([{"source_item_id": 1, "source_field": "body",
+            "value": "q", "supports": [], "authorization_source_item_id": null}]);
         assert!(parse(mixed).is_err());
         let mut unknown = project();
         unknown["extra"] = json!(1);
