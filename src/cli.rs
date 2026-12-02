@@ -180,7 +180,7 @@ pub(crate) fn failure_summary(report: &processing::Report) -> String {
         message.push_str("\nStopped early after repeated rate-limit or connection errors. Rerun without --reprocess to resume; completed groups are skipped.");
     }
     message.push_str(&format!(
-        "\nFull errors: sqlite3 <db> \"SELECT root_item_id,error FROM processing_failures WHERE run_id={}\"",
+        "\nFull errors: sqlite3 <db> \"SELECT root_item_id,error,rejected_output FROM processing_failures WHERE run_id={}\"",
         report.run_id
     ));
     message

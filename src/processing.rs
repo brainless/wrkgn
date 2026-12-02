@@ -152,7 +152,46 @@ impl Model for RigModel {
             .map_err(Clone::clone)?
             .block_on(async { extractor.extract(prompt).await })
             .map(|r| r.output)
-            .map_err(|e| rig_error(&e, &self.api_key, &self.base_url))
+            .map_err(|e| {
+                let mut message = rig_error(&e, &self.api_key, &self.base_url);
+                // Rig carries the rejected text; keep a redacted, bounded copy
+                // behind a marker that the Show HN loop splits off again.
+                if let rig_agent::completion::StructuredOutputError::Deserialization {
+                    output,
+                    ..
+                } = &e
+                {
+                    let safe = output
+                        .replace(self.base_url.as_str(), "[endpoint]")
+                        .replace(self.api_key.as_str(), "[redacted]");
+                    message.push_str(REJECTED_OUTPUT_MARKER);
+                    message.push_str(&bound_rejected_output(&safe));
+                }
+                message
+            })
+    }
+}
+
+/// Separates an error label from the rejected model text that Rig exposes on
+/// a deserialization failure. Model text is untrusted, so only the part before
+/// the marker is ever classified, reported or stored as the error.
+pub const REJECTED_OUTPUT_MARKER: &str = "\n\u{1}rejected-output\u{1}\n";
+/// Longest private rejected-output snippet, in characters.
+pub const REJECTED_OUTPUT_LIMIT: usize = 4000;
+
+/// Splits an error into its message and any rejected output attached to it.
+pub(crate) fn split_rejected_output(error: &str) -> (&str, Option<&str>) {
+    match error.split_once(REJECTED_OUTPUT_MARKER) {
+        Some((message, rejected)) => (message, Some(rejected)),
+        None => (error, None),
+    }
+}
+
+/// Bounds model text at a character boundary and marks any truncation.
+pub(crate) fn bound_rejected_output(text: &str) -> String {
+    match text.char_indices().nth(REJECTED_OUTPUT_LIMIT) {
+        Some((end, _)) => format!("{}...[truncated]", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -279,6 +318,15 @@ pub(crate) fn parse_suggested_delay(error: &str) -> Option<Duration> {
     (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds.min(60.0)))
 }
 pub(crate) fn validation_failure_kind(error: &str) -> Option<&'static str> {
+    // Show HN validation errors are `label: bounded detail`, optionally behind
+    // the prefix added when corrections are exhausted.
+    let show = error.strip_prefix("Show HN validation: ").unwrap_or(error);
+    if let Some(kind) = crate::show_extraction::VALIDATION_LABELS
+        .into_iter()
+        .find(|kind| show.starts_with(kind))
+    {
+        return Some(kind);
+    }
     [
         "structured output does not match the requested type",
         "the model returned no structured output",

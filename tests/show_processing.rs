@@ -337,6 +337,36 @@ fn oversized_tree_chunks_resume_and_consolidate() {
         1
     );
 }
+#[test]
+fn invented_consolidation_evidence_is_corrected_then_reflowed_quote_is_canonicalized() {
+    let (dir, mut store) = setup();
+    Collector::new(BranchApi, CollectionConfig::default())
+        .collect(&mut store, 100)
+        .unwrap();
+    let mut invented = output();
+    invented.project.as_mut().unwrap().evidence[0].value = "Show HN: Zeta".into();
+    let mut reflowed = output();
+    reflowed.project.as_mut().unwrap().evidence[0].value = "Show  HN:\nAlpha".into();
+    // Three chunks, a rejected then corrected first merge, then the second merge.
+    let m = model(vec![
+        Ok(output()),
+        Ok(output()),
+        Ok(output()),
+        Ok(invented),
+        Ok(reflowed),
+        Ok(output()),
+    ]);
+    let report = process_thread(&mut store, 100, &m, false).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.processed, 1);
+    assert_eq!(m.calls.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        db(&dir)
+            .query_row("SELECT count(*) FROM mentions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
 struct MonthlyApi;
 impl HnApi for MonthlyApi {
     fn fetch_item(&self, id: i64) -> Result<Option<Value>, FetchError> {
@@ -1257,4 +1287,91 @@ fn concurrency_limit_is_respected_and_one_failure_is_isolated() {
     assert_eq!(results[0].as_ref().unwrap().skipped, 1);
     assert_eq!(results[1].as_ref().unwrap().processed, 1);
     assert_eq!(results[2].as_ref().unwrap().skipped, 1);
+}
+
+fn failure_row(dir: &tempfile::TempDir) -> (String, Option<String>) {
+    db(dir)
+        .query_row(
+            "SELECT error,rejected_output FROM processing_failures",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+fn files_under(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_under(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+#[test]
+fn rejected_rig_output_is_stored_bounded_and_private() {
+    let (dir, mut store) = setup();
+    let secret = "SECRET-REJECTED-TOKEN";
+    let raw = format!("{{\"evidence\":[\"{secret}\"]}}{}", "é".repeat(5000));
+    let bad = || {
+        Err(format!(
+            "structured output does not match the requested type: missing field `x`{}{raw}",
+            wrkgn::processing::REJECTED_OUTPUT_MARKER
+        ))
+    };
+    let m = model(vec![bad(), bad(), bad()]);
+    let report = process_thread(&mut store, 100, &m, false).unwrap();
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(m.calls.load(Ordering::SeqCst), 3);
+    // Reports carry only the error label and detail, never the model text.
+    assert!(!report.failed[0].1.contains(secret));
+    let (error, rejected) = failure_row(&dir);
+    assert!(!error.contains(secret) && !error.contains("rejected-output"));
+    assert!(error.starts_with("structured output does not match"));
+    let rejected = rejected.expect("snippet stored");
+    assert!(rejected.contains(secret));
+    assert!(rejected.ends_with("...[truncated]"));
+    assert_eq!(
+        rejected.chars().count(),
+        wrkgn::processing::REJECTED_OUTPUT_LIMIT + "...[truncated]".len()
+    );
+
+    publication::approve_thread(&mut store, 100).ok();
+    let path = dir.path().join("public");
+    publication::export(&mut store, &path).unwrap();
+    let mut files = Vec::new();
+    files_under(&path, &mut files);
+    assert!(!files.is_empty());
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(
+            !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "{file:?}"
+        );
+    }
+}
+#[test]
+fn local_validation_failure_stores_serialized_rejected_output() {
+    let (dir, mut store) = setup();
+    let invalid = || {
+        let mut value = output();
+        value.project.as_mut().unwrap().mention.source_item_id = 999;
+        Ok(value)
+    };
+    let m = model(vec![invalid(), invalid(), invalid()]);
+    let report = process_thread(&mut store, 100, &m, false).unwrap();
+    assert_eq!(report.failed.len(), 1);
+    let (error, rejected) = failure_row(&dir);
+    assert!(error.starts_with("Show HN validation: "), "{error}");
+    let rejected = rejected.expect("snippet stored");
+    assert!(rejected.contains("\"source_item_id\":999"), "{rejected}");
+    assert!(rejected.chars().count() <= wrkgn::processing::REJECTED_OUTPUT_LIMIT + 20);
+
+    // A story that succeeds stores no snippet.
+    let (dir, mut store) = setup();
+    process_thread(&mut store, 100, &model(vec![Ok(output())]), false).unwrap();
+    let count: i64 = db(&dir)
+        .query_row("SELECT count(*) FROM processing_failures", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }
