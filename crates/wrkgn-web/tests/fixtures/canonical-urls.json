@@ -354,6 +354,84 @@
       "input": "/?audience=researchers",
       "status": null,
       "location": null
+    },
+    {
+      "name": "date range in order",
+      "input": "/?from=2021",
+      "status": null,
+      "location": null
+    },
+    {
+      "name": "date params after search",
+      "input": "/?from=2020&q=field",
+      "status": 301,
+      "location": "/?q=field&from=2020"
+    },
+    {
+      "name": "swapped years",
+      "input": "/?from=2024&to=2021",
+      "status": 301,
+      "location": "/?from=2021&to=2024"
+    },
+    {
+      "name": "malformed years dropped",
+      "input": "/?from=abc&to=20&source=monthly",
+      "status": 301,
+      "location": "/?source=monthly"
+    },
+    {
+      "name": "lower bound equals first year",
+      "input": "/?from=2020",
+      "status": 302,
+      "location": "/"
+    },
+    {
+      "name": "upper bound equals last year",
+      "input": "/?to=2024",
+      "status": 302,
+      "location": "/"
+    },
+    {
+      "name": "year not published",
+      "input": "/?from=2022&to=2023",
+      "status": 302,
+      "location": "/"
+    },
+    {
+      "name": "source filter",
+      "input": "/?source=show-hn",
+      "status": null,
+      "location": null
+    },
+    {
+      "name": "source sorted and deduped",
+      "input": "/?source=show-hn&source=monthly&source=show-hn",
+      "status": 301,
+      "location": "/?source=monthly&source=show-hn"
+    },
+    {
+      "name": "all sources selected",
+      "input": "/?source=monthly&source=show-hn",
+      "status": 302,
+      "location": "/"
+    },
+    {
+      "name": "unknown source dropped",
+      "input": "/?source=monthly&source=other",
+      "status": 302,
+      "location": "/?source=monthly"
+    },
+    {
+      "name": "all filters order",
+      "input": "/?sort=comments-asc&category=education&source=monthly&to=2024&from=2021&q=field",
+      "status": 301,
+      "location": "/?q=field&from=2021&to=2024&source=monthly&category=education&sort=comments-asc"
+    },
+    {
+      "name": "landing ignores date and source",
+      "input": "/categories/education/?from=2020&source=monthly",
+      "status": 301,
+      "location": "/categories/education/"
     }
   ]
 }

@@ -158,6 +158,11 @@ pub fn is_discovery_path(path: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub q: String,
+    /// Inclusive UTC years; a project matches when any mention falls inside.
+    pub from: Option<u16>,
+    pub to: Option<u16>,
+    /// Mention sources (`show-hn`, `monthly`), any-of.
+    pub source: Vec<String>,
     pub category: Vec<String>,
     pub audience: Vec<String>,
     pub sort: Sort,
@@ -170,6 +175,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             q: String::new(),
+            from: None,
+            to: None,
+            source: vec![],
             category: vec![],
             audience: vec![],
             sort: Sort::default(),
@@ -181,6 +189,9 @@ impl Default for State {
 impl State {
     pub fn has_criteria(&self) -> bool {
         !self.q.is_empty()
+            || self.from.is_some()
+            || self.to.is_some()
+            || !self.source.is_empty()
             || !self.category.is_empty()
             || !self.audience.is_empty()
             || self.sort != Sort::default()
@@ -192,12 +203,24 @@ impl State {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
+    /// Sources (`show-hn`, `monthly`) present in the snapshot.
+    pub source: BTreeSet<String>,
+    /// UTC years in which some mention was shared.
+    pub years: BTreeSet<u16>,
     pub category: BTreeSet<String>,
     pub audience: BTreeSet<String>,
 }
 impl Options {
     pub fn from_projects(projects: &[Discovery]) -> Self {
         Self {
+            source: projects
+                .iter()
+                .flat_map(|p| p.sources.iter().cloned())
+                .collect(),
+            years: projects
+                .iter()
+                .flat_map(|p| p.shared_years.iter().copied())
+                .collect(),
             category: projects
                 .iter()
                 .flat_map(|p| p.categories.iter().cloned())
@@ -215,6 +238,18 @@ impl Options {
         }
     }
     pub fn retain_known(&self, state: &mut State) {
+        state.source.retain(|s| self.source.contains(s));
+        // Selecting every known source is the same as not filtering.
+        if state.source.len() == self.source.len() {
+            state.source.clear();
+        }
+        let (first, last) = (self.years.first().copied(), self.years.last().copied());
+        state.from = state
+            .from
+            .filter(|y| self.years.contains(y) && Some(*y) != first);
+        state.to = state
+            .to
+            .filter(|y| self.years.contains(y) && Some(*y) != last);
         state.category.retain(|s| self.category.contains(s));
         state.audience.retain(|s| self.audience.contains(s));
     }
@@ -262,6 +297,12 @@ fn path_page(path: &str) -> usize {
         .map(digits_page)
         .unwrap_or(1)
 }
+/// A four-digit UTC year; anything else is dropped.
+fn year(raw: &str) -> Option<u16> {
+    (raw.len() == 4 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse().ok())
+        .flatten()
+}
 /// Normalize syntax only. Unknown filter values remain until the snapshot phase.
 pub fn read_state(path: &str, query: Option<&str>) -> State {
     let pairs: Vec<_> = form_urlencoded::parse(query.unwrap_or_default().as_bytes()).collect();
@@ -280,6 +321,12 @@ pub fn read_state(path: &str, query: Option<&str>) -> State {
             .into_iter()
             .collect()
     };
+    let (mut from, mut to) = (first("from").and_then(year), first("to").and_then(year));
+    if let (Some(a), Some(b)) = (from, to)
+        && a > b
+    {
+        (from, to) = (to, from);
+    }
     // A landing page is a fixed criterion: query filters, search and sort are
     // not read, so they redirect away; only `page` is honoured.
     if let Some((fixed, segment)) = parse_landing(path) {
@@ -293,6 +340,9 @@ pub fn read_state(path: &str, query: Option<&str>) -> State {
     }
     State {
         q: normalize_query(first("q").unwrap_or_default()),
+        from,
+        to,
+        source: values("source"),
         category: values("category"),
         audience: values("audience"),
         sort: Sort::parse(first("sort").unwrap_or_default()),
@@ -314,6 +364,15 @@ pub fn state_url(state: &State) -> String {
     let mut params = form_urlencoded::Serializer::new(String::new());
     if !state.q.is_empty() {
         params.append_pair("q", &state.q);
+    }
+    if let Some(year) = state.from {
+        params.append_pair("from", &format!("{year:04}"));
+    }
+    if let Some(year) = state.to {
+        params.append_pair("to", &format!("{year:04}"));
+    }
+    for value in &state.source {
+        params.append_pair("source", value);
     }
     for value in &state.category {
         params.append_pair("category", value);
@@ -417,6 +476,12 @@ impl DiscoveryIndex {
                 .as_ref()
                 .is_some_and(|f| !f.facet.labels(p).contains(&f.slug))
                 || (!query.is_empty() && !p.searchable_text.contains(&query))
+                || (!state.source.is_empty() && !state.source.iter().any(|s| p.sources.contains(s)))
+                || (state.from.is_some() || state.to.is_some())
+                    && !p.shared_years.iter().any(|y| {
+                        state.from.is_none_or(|from| *y >= from)
+                            && state.to.is_none_or(|to| *y <= to)
+                    })
                 || (!state.category.is_empty()
                     && !state.category.iter().any(|s| p.categories.contains(s)))
                 || (!state.audience.is_empty()

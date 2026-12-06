@@ -40,6 +40,8 @@ fn project(id: i64, slug: &str, name: Option<&str>, description: &str, at: i64) 
         latest_shared_at: at,
         comment_count: 0,
         searchable_text: format!("{slug} {description}"),
+        sources: vec!["monthly".into()],
+        shared_years: vec![2023],
     }
 }
 fn mention(p: &Discovery, shared_at: i64) -> Mention {
@@ -53,6 +55,7 @@ fn mention(p: &Discovery, shared_at: i64) -> Mention {
         author: Some("alice".into()),
         shared_at,
         source_excerpt: "excerpt".into(),
+        source: if p.id == 4 { "show-hn" } else { "monthly" }.into(),
         builder_usernames: p.builder_usernames.clone(),
         links: vec![],
         evidence: vec![Evidence {
@@ -109,7 +112,7 @@ async fn app() -> (tempfile::TempDir, axum::Router) {
         })
         .collect();
     let metadata = Metadata {
-        schema_version: 6,
+        schema_version: 7,
         version: "0123456789abcdef".into(),
         exported_at: 100,
         categories: taxonomy(&[
@@ -436,4 +439,42 @@ async fn fonts_are_self_hosted_and_preloaded() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn date_and_source_results_are_noindex_with_home_canonical_and_controls() {
+    let (_d, app) = app().await;
+    let (_, home, _) = get(&app, "/").await;
+    // Sidebar order: search, date range, source, then the taxonomy filters.
+    let at = |needle: &str| home.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    assert!(at("id=\"project-search\"") < at("name=\"from\""));
+    assert!(at("name=\"from\"") < at("name=\"to\""));
+    assert!(at("name=\"to\"") < at("<legend>Source"));
+    assert!(at("<legend>Source") < at("<legend>Category"));
+    assert!(home.contains("value=\"show-hn\"") && home.contains("Show HN"));
+    assert!(home.contains("What are you working on?"));
+    assert!(home.find("value=\"2023\"").unwrap() < home.find("value=\"2019\"").unwrap());
+    for uri in ["/?source=show-hn", "/?from=2022", "/?from=2020&to=2022"] {
+        let (status, page, _) = get(&app, uri).await;
+        assert_eq!(status, 200, "{uri}");
+        let h = head(&page);
+        assert!(
+            h.contains("<meta name=\"robots\" content=\"noindex, follow\">"),
+            "{uri}"
+        );
+        assert!(
+            h.contains("<link rel=\"canonical\" href=\"https://example.test/\">"),
+            "{uri}"
+        );
+    }
+    let (_, page, _) = get(&app, "/?from=2022&to=2022&source=show-hn").await;
+    assert!(page.contains("<option value=\"2022\" selected>"));
+    assert!(page.contains("value=\"show-hn\" data-filter-input=\"source\" checked"));
+    // Landing pages ignore the parameters.
+    let (status, _, headers) = get(&app, "/categories/productivity/?from=2022").await;
+    assert_eq!(status, 301);
+    assert_eq!(
+        headers[axum::http::header::LOCATION],
+        "/categories/productivity/"
+    );
 }

@@ -421,6 +421,29 @@ fn cross_mode_matching_dates_comments_and_stable_slug() {
     assert_eq!(discovery[0]["comment_count"], 2);
     assert_eq!(discovery[0]["latest_shared_at"], 1000);
     assert_eq!(discovery[0]["slug"], slug);
+    // This project merges a monthly and a Show HN mention.
+    assert_eq!(
+        discovery[0]["sources"],
+        serde_json::json!(["monthly", "show-hn"])
+    );
+    assert!(
+        discovery[0]["shared_years"]
+            .as_array()
+            .is_some_and(|years| !years.is_empty())
+    );
+    let detail = wrkgn_public_snapshot::detail(&conn, &slug)
+        .unwrap()
+        .unwrap();
+    assert!(detail.mentions.iter().any(|m| m.source == "show-hn"));
+    assert!(detail.mentions.iter().any(|m| m.source == "monthly"));
+    // Validation rejects unknown sources even when the CHECK constraint is bypassed.
+    let copy = dir.path().join("bad.sqlite");
+    let snapshot = path.join("snapshots").join(&version).join("public.sqlite");
+    std::fs::copy(snapshot, &copy).unwrap();
+    let bad = rusqlite::Connection::open(&copy).unwrap();
+    bad.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE mentions SET source='other'")
+        .unwrap();
+    assert!(wrkgn_public_snapshot::validate_connection(&bad, None).is_err());
 }
 #[test]
 fn failed_support_edit_hides_stale_export() {

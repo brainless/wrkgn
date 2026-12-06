@@ -243,7 +243,7 @@ cargo run -p wrkgn-web -- check local-data/public-export
 cargo run -p wrkgn-web -- --snapshot local-data/public-export
 ```
 
-Open http://127.0.0.1:3000. The export must be schema 6; run `cargo run --bin wrkgn -- export` first if the selected snapshot predates this implementation. The server reads the export directly and needs no credentials. `check` also accepts one `public.sqlite` file and uses the same validation as startup/reload.
+Open http://127.0.0.1:3000. The export must be schema 7; run `cargo run --bin wrkgn -- export` first if the selected snapshot predates this implementation. The server reads the export directly and needs no credentials. `check` also accepts one `public.sqlite` file and uses the same validation as startup/reload.
 
 For asset edits, run `npm run watch --prefix crates/wrkgn-web/assets` in another terminal. Restart `cargo run` after an asset rebuild so Cargo embeds the new hash/output. Snapshot updates need no rebuild: finish export, then run `kill -HUP <wrkgn-web-pid>` against the actual server process. Invalid replacements are logged and the old snapshot continues serving. Logs show method, path, status and duration, without query strings, cookies or IPs. `/healthz` shows build and selected snapshot versions; local builds use build ID `dev`.
 
@@ -253,7 +253,7 @@ Use `--bind`, `--public-origin`, `--connections`, `--render-limit` and cache opt
 
 Comment counts for sorting are exported from stored reply relationships. Run `export` again to update counts after collection and review; no model rerun is needed solely to add counts.
 
-Inspect list cards, all four date/comment sort orders, direct project URLs, source excerpts and attribution, Category/Audience filtering, ordinary pagination, and modal back/forward behavior in the local server. Check narrow and wide layouts. See the [manual browser checklist](docs/development.md#manual-browser-checklist).
+Inspect list cards, all four date/comment sort orders, direct project URLs, source excerpts and attribution, Date range, Source, Category and Audience filtering, ordinary pagination, and modal back/forward behavior in the local server. Check narrow and wide layouts. See the [manual browser checklist](docs/development.md#manual-browser-checklist).
 
 The shared detail component shows the story/comment posting author separately from the actual author and date of each supporting evidence entry. Builder attribution remains an assumption based on the source author and explicitly named additional builders, not verified ownership.
 
@@ -286,6 +286,8 @@ scripts/status.sh
 Publishing validates the exact selected `public.sqlite`, verifies the upload, atomically switches the snapshot pointer, reloads the service and waits for its snapshot ID. Failed activation restores the old pointer without purging. Existing versions are immutable and reused only when their checksum matches. Five snapshots are retained, including current and previous. Deployment/publication operations serialize on a server lock.
 
 Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID` locally in the environment or `.env`. Scope the token to Cache Purge on the wrkgn.com zone. Publishing purges only the production and staging hostnames from `deploy/wrkgn.conf`, in one request. Missing tokens cause a warning and skip purging; old cached content can remain visible. A purge failure exits nonzero after the successful publication, so retry with `--purge-only`. Tokens never go to the VPS. Deployment does not purge unless `--purge` is supplied.
+
+When the public schema version changes (6 to 7 added per-mention sources for the Source and Date range filters), the server accepts only the new schema: re-export locally with `wrkgn export`, run `scripts/deploy.sh`, then `scripts/publish-data.sh` back to back. The new release rejects the old schema-6 snapshot until the schema-7 data is published.
 
 Production has served `https://wrkgn.com` from the VPS since 2026-11-18; inspect it after publishing (`https://next.wrkgn.com` remains a staging hostname on the same tunnel). To undo a bad change, use `scripts/publish-data.sh --rollback` for data or `scripts/deploy.sh --rollback` for the release; see [hosting](docs/hosting.md#staging-and-cutover). Keep a working correction/removal contact route on the public site. An UptimeRobot monitor checks `https://wrkgn.com/healthz`.
 

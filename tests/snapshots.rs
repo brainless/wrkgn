@@ -32,7 +32,7 @@ fn point(export: &Path, v: &str) {
     fs::write(
         export.join("current.json"),
         format!(
-            r#"{{"schema_version":6,"version":"{v}","snapshot":"snapshots/{v}/manifest.json"}}"#
+            r#"{{"schema_version":7,"version":"{v}","snapshot":"snapshots/{v}/manifest.json"}}"#
         ),
     )
     .unwrap();

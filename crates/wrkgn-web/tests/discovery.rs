@@ -25,6 +25,12 @@ fn project(id: i64, date: i64, comments: i64, text: &str) -> Discovery {
         latest_shared_at: date,
         comment_count: comments,
         searchable_text: text.into(),
+        sources: vec![if id % 2 == 0 { "show-hn" } else { "monthly" }.into()],
+        shared_years: if id % 2 == 0 {
+            vec![2020]
+        } else {
+            vec![2021, 2024]
+        },
     }
 }
 
@@ -232,4 +238,98 @@ fn audience_landing_state_mirrors_category() {
     assert!(wrkgn_web::discovery::is_discovery_path(
         "/audiences/researchers/page/2/"
     ));
+}
+
+fn dated(id: i64, sources: &[&str], years: &[u16]) -> Discovery {
+    Discovery {
+        sources: sources.iter().map(|s| s.to_string()).collect(),
+        shared_years: years.to_vec(),
+        ..project(id, id, 0, "field")
+    }
+}
+
+#[test]
+fn date_range_matches_any_mention_year_and_source_is_any_of() {
+    let index = DiscoveryIndex::new(vec![
+        dated(1, &["monthly", "show-hn"], &[2019, 2024]),
+        dated(2, &["show-hn"], &[2021]),
+        dated(3, &["monthly"], &[2022]),
+    ]);
+    let ids = |state: State| -> Vec<i64> {
+        let mut ids: Vec<_> = index
+            .page(&state)
+            .indices
+            .iter()
+            .map(|&i| index.projects[i].id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let range = |from, to| State {
+        from,
+        to,
+        ..State::default()
+    };
+    // Project 1 has mentions in 2019 and 2024 but none in between, yet matches
+    // either end of the range.
+    assert_eq!(ids(range(Some(2019), Some(2019))), [1]);
+    assert_eq!(ids(range(Some(2024), None)), [1]);
+    assert_eq!(ids(range(Some(2020), Some(2023))), [2, 3]);
+    assert_eq!(ids(range(None, Some(2021))), [1, 2]);
+    let source = |values: &[&str]| State {
+        source: values.iter().map(|s| s.to_string()).collect(),
+        ..State::default()
+    };
+    assert_eq!(ids(source(&["show-hn"])), [1, 2]);
+    assert_eq!(ids(source(&["monthly"])), [1, 3]);
+    assert_eq!(ids(source(&["monthly", "show-hn"])), [1, 2, 3]);
+    assert_eq!(
+        ids(State {
+            source: vec!["show-hn".into()],
+            from: Some(2020),
+            ..State::default()
+        }),
+        [1, 2]
+    );
+    assert!(
+        State {
+            from: Some(2020),
+            ..State::default()
+        }
+        .has_criteria()
+    );
+}
+
+#[test]
+fn date_and_source_urls_canonicalize() {
+    let index = DiscoveryIndex::new(vec![
+        dated(1, &["monthly", "show-hn"], &[2019, 2024]),
+        dated(2, &["show-hn"], &[2021]),
+    ]);
+    let check = |input: &str| {
+        let (path, query) = input.split_once('?').unwrap();
+        index.resolve(path, Some(query)).redirect
+    };
+    let swapped = check("/?from=2024&to=2021").unwrap();
+    assert_eq!(
+        (swapped.status, swapped.location.as_str()),
+        (301, "/?from=2021&to=2024")
+    );
+    let malformed = check("/?from=24&to=abc&source=show-hn").unwrap();
+    assert_eq!(
+        (malformed.status, malformed.location.as_str()),
+        (301, "/?source=show-hn")
+    );
+    // Unknown source and years outside the published range are pruned.
+    let unknown = check("/?source=other").unwrap();
+    assert_eq!((unknown.status, unknown.location.as_str()), (302, "/"));
+    let outside = check("/?from=2030").unwrap();
+    assert_eq!((outside.status, outside.location.as_str()), (302, "/"));
+    // Full bounds and all known sources are equivalent to no filter.
+    let full = check("/?from=2019&to=2024&source=monthly&source=show-hn").unwrap();
+    assert_eq!((full.status, full.location.as_str()), (302, "/"));
+    assert!(check("/?from=2021&to=2021&source=show-hn").is_none());
+    // Landing pages ignore the new parameters.
+    let landing = index.resolve("/categories/education/", Some("from=2020&source=monthly"));
+    assert_eq!(landing.redirect.unwrap().location, "/categories/education/");
 }

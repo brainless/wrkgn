@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 pub const DATABASE_FILE: &str = "public.sqlite";
-pub const VERSION_PREFIX: &[u8] = b"public-schema-6";
+pub const VERSION_PREFIX: &[u8] = b"public-schema-7";
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,10 @@ pub struct Discovery {
     pub latest_shared_at: i64,
     pub comment_count: i64,
     pub searchable_text: String,
+    /// Distinct mention sources (`monthly`, `show-hn`), sorted.
+    pub sources: Vec<String>,
+    /// Distinct UTC years of the project's mentions' `shared_at`, ascending.
+    pub shared_years: Vec<u16>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Detail {
@@ -45,12 +49,14 @@ pub struct Mention {
     pub author: Option<String>,
     pub shared_at: i64,
     pub source_excerpt: String,
+    /// `monthly` or `show-hn`.
+    pub source: String,
     pub builder_usernames: Vec<String>,
     pub links: Vec<String>,
     pub evidence: Vec<Evidence>,
 }
 /// Evidence support mappings and authorization dependencies are private to the pipeline.
-/// Deserializing schema-6 JSON intentionally discards its legacy `supports` member.
+/// Deserializing legacy JSON intentionally discards its legacy `supports` member.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub source_item_id: i64,
@@ -176,7 +182,7 @@ CREATE TABLE taxonomy (kind TEXT NOT NULL, slug TEXT NOT NULL, label TEXT NOT NU
 CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT, description TEXT NOT NULL, problem TEXT, audience TEXT, latest_shared_at INTEGER NOT NULL, comment_count INTEGER NOT NULL, searchable_text TEXT NOT NULL) STRICT;
 CREATE TABLE project_builders (project_id INTEGER NOT NULL REFERENCES projects(id), username TEXT NOT NULL, PRIMARY KEY(project_id,username)) STRICT;
 CREATE TABLE project_labels (project_id INTEGER NOT NULL REFERENCES projects(id), kind TEXT NOT NULL, slug TEXT NOT NULL, PRIMARY KEY(project_id,kind,slug), FOREIGN KEY(kind,slug) REFERENCES taxonomy(kind,slug)) STRICT;
-CREATE TABLE mentions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), position INTEGER NOT NULL, name TEXT, description TEXT NOT NULL, problem TEXT, audience TEXT, source_item_id INTEGER NOT NULL, source_url TEXT NOT NULL, author TEXT, shared_at INTEGER NOT NULL, source_excerpt TEXT NOT NULL, UNIQUE(project_id,position)) STRICT;
+CREATE TABLE mentions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), position INTEGER NOT NULL, name TEXT, description TEXT NOT NULL, problem TEXT, audience TEXT, source_item_id INTEGER NOT NULL, source_url TEXT NOT NULL, author TEXT, shared_at INTEGER NOT NULL, source_excerpt TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('monthly','show-hn')), UNIQUE(project_id,position)) STRICT;
 CREATE TABLE mention_builders (mention_id INTEGER NOT NULL REFERENCES mentions(id), position INTEGER NOT NULL, username TEXT NOT NULL, PRIMARY KEY(mention_id,position)) STRICT;
 CREATE TABLE mention_links (mention_id INTEGER NOT NULL REFERENCES mentions(id), position INTEGER NOT NULL, url TEXT NOT NULL, PRIMARY KEY(mention_id,position)) STRICT;
 CREATE TABLE evidence (mention_id INTEGER NOT NULL REFERENCES mentions(id), position INTEGER NOT NULL, source_item_id INTEGER NOT NULL, source_field TEXT NOT NULL, value TEXT NOT NULL, author TEXT, shared_at INTEGER NOT NULL, source_url TEXT NOT NULL, PRIMARY KEY(mention_id,position)) STRICT;
@@ -219,6 +225,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "author",
             "shared_at",
             "source_excerpt",
+            "source",
         ],
     ),
     ("mention_builders", &["mention_id", "position", "username"]),
@@ -342,7 +349,7 @@ pub fn write_database(
         for (position, m) in d.mentions.iter().enumerate() {
             mention_id += 1;
             sql(tx.execute(
-                "INSERT INTO mentions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO mentions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     mention_id,
                     d.id,
@@ -355,7 +362,8 @@ pub fn write_database(
                     m.source_url,
                     m.author,
                     m.shared_at,
-                    m.source_excerpt
+                    m.source_excerpt,
+                    m.source
                 ],
             ))?;
             for (i, b) in m.builder_usernames.iter().enumerate() {
@@ -456,6 +464,8 @@ pub fn discovery(conn: &Connection) -> Result<Vec<Discovery>> {
             builder_usernames: vec![],
             categories: vec![],
             audience_labels: vec![],
+            sources: vec![],
+            shared_years: vec![],
         })
     }))?
     .collect())?;
@@ -489,6 +499,28 @@ pub fn discovery(conn: &Connection) -> Result<Vec<Discovery>> {
             _ => return Err("unknown label kind".into()),
         }
     }
+    let mut st = sql(conn.prepare(
+        "SELECT project_id,source,CAST(strftime('%Y',shared_at,'unixepoch') AS INTEGER) FROM mentions",
+    ))?;
+    for row in sql(st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }))? {
+        let (id, source, year) = sql(row)?;
+        let i = *positions.get(&id).ok_or("orphan mention")?;
+        let year = u16::try_from(year).map_err(|_| "mention year out of range")?;
+        projects[i].sources.push(source);
+        projects[i].shared_years.push(year);
+    }
+    for p in &mut projects {
+        p.sources.sort();
+        p.sources.dedup();
+        p.shared_years.sort_unstable();
+        p.shared_years.dedup();
+    }
     Ok(projects)
 }
 pub fn detail(conn: &Connection, slug: &str) -> Result<Option<Detail>> {
@@ -508,7 +540,7 @@ pub fn detail(conn: &Connection, slug: &str) -> Result<Option<Detail>> {
     let Some((id, slug, name)) = identity else {
         return Ok(None);
     };
-    let mut st=sql(conn.prepare("SELECT id,name,description,problem,audience,source_item_id,source_url,author,shared_at,source_excerpt FROM mentions WHERE project_id=?1 ORDER BY position"))?;
+    let mut st=sql(conn.prepare("SELECT id,name,description,problem,audience,source_item_id,source_url,author,shared_at,source_excerpt,source FROM mentions WHERE project_id=?1 ORDER BY position"))?;
     let rows = sql(sql(st.query_map([id], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -522,6 +554,7 @@ pub fn detail(conn: &Connection, slug: &str) -> Result<Option<Detail>> {
                 author: r.get(7)?,
                 shared_at: r.get(8)?,
                 source_excerpt: r.get(9)?,
+                source: r.get(10)?,
                 builder_usernames: vec![],
                 links: vec![],
                 evidence: vec![],
@@ -663,7 +696,7 @@ pub fn validate_connection(conn: &Connection, expected_version: Option<&str>) ->
         "SELECT EXISTS(SELECT project_id FROM project_builders GROUP BY project_id,username HAVING count(*)>1)",
         "SELECT EXISTS(SELECT project_id FROM project_labels GROUP BY project_id,kind,slug HAVING count(*)>1)",
         "SELECT EXISTS(SELECT 1 FROM project_labels l LEFT JOIN taxonomy t ON t.kind=l.kind AND t.slug=l.slug WHERE t.slug IS NULL)",
-        "SELECT EXISTS(SELECT 1 FROM mentions WHERE id<=0 OR position<0 OR shared_at<0 OR source_item_id<=0 OR trim(description)='')",
+        "SELECT EXISTS(SELECT 1 FROM mentions WHERE id<=0 OR position<0 OR shared_at<0 OR source_item_id<=0 OR trim(description)='' OR source NOT IN ('monthly','show-hn') OR shared_at>253402300799)",
         "SELECT EXISTS(SELECT id FROM mentions GROUP BY id HAVING count(*)>1)",
         "SELECT EXISTS(SELECT project_id FROM mentions GROUP BY project_id,position HAVING count(*)>1)",
         "SELECT EXISTS(SELECT 1 FROM projects p WHERE NOT EXISTS(SELECT 1 FROM mentions m WHERE m.project_id=p.id AND m.position=0 AND m.shared_at=p.latest_shared_at AND m.name IS p.name AND m.description=p.description AND m.problem IS p.problem AND m.audience IS p.audience))",

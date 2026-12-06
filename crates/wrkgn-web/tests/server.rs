@@ -57,7 +57,7 @@ fn fixture(path: &Path, version: &str) {
             .collect()
     };
     let metadata = Metadata {
-        schema_version: 6,
+        schema_version: 7,
         version: version.into(),
         exported_at: 100,
         categories: taxonomy(&categories),
@@ -76,6 +76,8 @@ fn fixture(path: &Path, version: &str) {
         latest_shared_at: 100,
         comment_count: 2,
         searchable_text: "sample café".into(),
+        sources: vec!["monthly".into()],
+        shared_years: vec![1970],
     };
     let detail = Detail {
         id: 1,
@@ -91,6 +93,7 @@ fn fixture(path: &Path, version: &str) {
             author: Some("builder".into()),
             shared_at: 100,
             source_excerpt: "sample".into(),
+            source: "monthly".into(),
             builder_usernames: vec!["builder".into()],
             links: vec!["https://example.com/".into()],
             evidence: vec![Evidence {

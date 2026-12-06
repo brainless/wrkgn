@@ -44,7 +44,7 @@ Run locally on the Apple Silicon Mac. Required local tools: Bash, SSH/SCP, Pytho
 
 ## Code and data publication
 
-Build and inspect the schema-6 export locally first; see [MANAGE.md](../MANAGE.md). Then run:
+Build and inspect the schema-7 export locally first; see [MANAGE.md](../MANAGE.md). The server accepts only schema 7 with no compatibility window, so when the schema changes (6 to 7), re-export locally, run `scripts/deploy.sh` and then `scripts/publish-data.sh` back to back: the new release rejects a schema-6 snapshot, so it cannot serve (or reload) the old data until the schema-7 snapshot is published. Then run:
 
 ```sh
 scripts/deploy.sh
@@ -54,7 +54,7 @@ scripts/status.sh
 
 Deploy refuses a dirty Git tree unless `--allow-dirty` is passed; such releases are marked dirty. It builds assets, builds a native Mac validator, checks the export, then cross-compiles the Linux release with a recorded commit/build ID. Uploads use temporary paths, SHA-256 verification and immutable final release directories. The first deployment seeds the validated export only when no server snapshot is selected, resolving the initial binary/data dependency. Later code releases preserve selected data. Activation switches the release pointer, restarts and polls loopback `/healthz` for the intended build and snapshot. Failure restores the prior selection and verifies recovery; first deployment has no prior working release. Code deployment does not purge by default; `--purge` evicts HTML after a rendering change, including a changed hashed image or font whose new URL is referenced from cached HTML (hashed asset URLs themselves are immutable and need no purge).
 
-Publishing defaults to `local-data/public-export` and native checker `target/release/wrkgn-web`, which deploy leaves available. Use `--export PATH`, `--checker PATH`, or `WRKGN_WEB_CHECK_BIN` as needed. It resolves the schema-6 `current.json` pointer and its `manifest.json`, freezes a local copy, validates its version, uploads only `public.sqlite`, checks the SHA-256 and validates remotely before switching. An existing immutable version must match its checksum. It reloads (or starts when necessary), polls health for the exact snapshot version, and restores the prior pointer on activation failure without purging. No raw payloads, working database, private history or model credentials go to the VPS.
+Publishing defaults to `local-data/public-export` and native checker `target/release/wrkgn-web`, which deploy leaves available. Use `--export PATH`, `--checker PATH`, or `WRKGN_WEB_CHECK_BIN` as needed. It resolves the schema-7 `current.json` pointer and its `manifest.json`, freezes a local copy, validates its version, uploads only `public.sqlite`, checks the SHA-256 and validates remotely before switching. An existing immutable version must match its checksum. It reloads (or starts when necessary), polls health for the exact snapshot version, and restores the prior pointer on activation failure without purging. No raw payloads, working database, private history or model credentials go to the VPS.
 
 After a verified snapshot switch, a single local API request purges both configured hostnames. Missing token permits publish with a warning; cached content can remain stale until purged. API failure exits nonzero after the verified publication; retry purge alone. Never use whole-zone purge.
 

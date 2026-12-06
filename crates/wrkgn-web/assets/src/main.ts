@@ -48,7 +48,15 @@ function enhance(directory: HTMLElement, form: HTMLFormElement) {
     const active = document.activeElement;
     const q = next.querySelector<HTMLInputElement>('[name="q"]');
     if (q && (active !== searchInput() || normalizeQuery(searchInput().value) !== q.value)) searchInput().value = q.value;
-    for (const name of ['category', 'audience']) {
+    for (const name of ['from', 'to']) {
+      const select = form.querySelector<HTMLSelectElement>(`select[name="${name}"]`);
+      const incoming = next.querySelector<HTMLSelectElement>(`select[name="${name}"]`);
+      if (!select || !incoming) continue;
+      const options = (node: HTMLSelectElement) => [...node.options].map(option => option.value).join('\0');
+      if (options(select) !== options(incoming)) select.replaceChildren(...[...incoming.options].map(option => option.cloneNode(true)));
+      select.value = incoming.value;
+    }
+    for (const name of ['source', 'category', 'audience']) {
       const group = form.querySelector(`[data-filter="${name}"]`);
       const incoming = next.querySelector(`[data-filter="${name}"]`);
       if (!group || !incoming) continue;
@@ -124,7 +132,8 @@ function enhance(directory: HTMLElement, form: HTMLFormElement) {
   searchInput().addEventListener('compositionend', () => searchInput().dispatchEvent(new Event('input')));
   searchInput().addEventListener('blur', () => { searchSession = false; ++searchEpoch; });
   form.addEventListener('change', event => {
-    if (!(event.target instanceof HTMLInputElement) || event.target.name === 'q') return;
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement || (target instanceof HTMLSelectElement && target.matches('[data-date-filter]'))) || target.name === 'q') return;
     cancelSearch(); change('push');
   });
   document.addEventListener('change', event => {
@@ -144,6 +153,7 @@ function enhance(directory: HTMLElement, form: HTMLFormElement) {
       event.preventDefault(); cancelSearch();
       searchInput().value = '';
       form.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(input => { input.checked = false; });
+      form.querySelectorAll<HTMLSelectElement>('[data-date-filter]').forEach(select => { select.value = ''; });
       form.querySelectorAll<HTMLSelectElement>('[data-sort]').forEach(select => { select.value = 'date-desc'; });
       directory.querySelectorAll<HTMLSelectElement>('[data-sort]').forEach(select => { select.value = 'date-desc'; });
       void loadList('/', 'push');

@@ -27,12 +27,12 @@ fn main() -> Result<(), String> {
     let selection = public::select(source)?;
     let (_, source_metadata) = public::open_validated(&selection.database)?;
     let hash = Sha256::digest(format!(
-        "synthetic-schema6-{count}-{}",
+        "synthetic-schema7-{count}-{}",
         args.get(3).map_or("0", String::as_str)
     ));
     let version = format!("{hash:x}")[..16].to_owned();
     let metadata = Metadata {
-        schema_version: 6,
+        schema_version: 7,
         version: version.clone(),
         exported_at: 0,
         categories: source_metadata.categories,
@@ -60,6 +60,7 @@ fn main() -> Result<(), String> {
             author: Some(builder.clone()),
             shared_at,
             source_excerpt: "Synthetic field notes".into(),
+            source: if n % 3 == 0 { "show-hn" } else { "monthly" }.into(),
             builder_usernames: vec![builder.clone()],
             links: vec![format!("https://example.test/project-{id}")],
             evidence: vec![Evidence {
@@ -91,6 +92,8 @@ fn main() -> Result<(), String> {
             audience_labels: vec!["developers".into()],
             latest_shared_at: shared_at,
             comment_count: (n % 1000) as i64,
+            sources: vec![mention.source.clone()],
+            shared_years: vec![2023],
             searchable_text: format!(
                 "{} {description} Organize observations Developers {builder}",
                 name.as_deref().unwrap()
@@ -117,11 +120,11 @@ fn main() -> Result<(), String> {
     };
     write(
         &directory.join("manifest.json"),
-        &serde_json::json!({"schema_version":6,"version":version,"database":"public.sqlite","project_count":count}),
+        &serde_json::json!({"schema_version":7,"version":version,"database":"public.sqlite","project_count":count}),
     )?;
     write(
         &output.join("current.json"),
-        &serde_json::json!({"schema_version":6,"version":version,"snapshot":format!("snapshots/{version}/manifest.json")}),
+        &serde_json::json!({"schema_version":7,"version":version,"snapshot":format!("snapshots/{version}/manifest.json")}),
     )?;
     println!(
         "Generated {count} synthetic projects at {} version={version}",
