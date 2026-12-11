@@ -56,10 +56,10 @@ cleanup() {
 }
 trap cleanup EXIT
 chmod 700 "$work_dir"
-python3 - "$WRKGN_REPO_ROOT" "$work_dir" "$tunnel_id" "$WRKGN_PORT" "$WRKGN_PRODUCTION_HOST" "$WRKGN_STAGING_HOST" "$purge_status" <<'PY'
+python3 - "$WRKGN_REPO_ROOT" "$work_dir" "$tunnel_id" "$WRKGN_PORT" "$WRKGN_PRODUCTION_HOST" "$WRKGN_STAGING_HOST" "$purge_status" "${WRKGN_UMAMI_WEBSITE_ID:-}" <<'PY'
 from pathlib import Path
 import sys
-root, out, tunnel, port, production, staging, purge = sys.argv[1:]
+root, out, tunnel, port, production, staging, purge, umami = sys.argv[1:]
 root, out = Path(root), Path(out)
 values = {'@TUNNEL_ID@':tunnel, '@PORT@':port, '@PRODUCTION_HOST@':production, '@STAGING_HOST@':staging}
 text = (root/'deploy/cloudflared/config.yml.in').read_text()
@@ -67,7 +67,7 @@ for key, value in values.items(): text = text.replace(key, value)
 (out/'config.yml').write_text(text)
 for name in ('wrkgn-web', 'cloudflared-wrkgn'):
     (out/(name+'.service')).write_text((root/('deploy/systemd/'+name+'.service.in')).read_text())
-(out/'web.env').write_text(f'WRKGN_WEB_BIND=127.0.0.1:{port}\nWRKGN_WEB_SNAPSHOT=/var/lib/wrkgn/current/public.sqlite\nWRKGN_WEB_PUBLIC_ORIGIN=https://{production}\n')
+(out/'web.env').write_text(f'WRKGN_WEB_BIND=127.0.0.1:{port}\nWRKGN_WEB_SNAPSHOT=/var/lib/wrkgn/current/public.sqlite\nWRKGN_WEB_PUBLIC_ORIGIN=https://{production}\n' + (f'WRKGN_WEB_UMAMI_WEBSITE_ID={umami}\n' if umami else ''))
 (out/'hostname-purge-status').write_text(purge+'\n')
 PY
 cp -- "$credentials" "$work_dir/credentials.json"

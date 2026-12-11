@@ -69,6 +69,10 @@ fn mention(p: &Discovery, shared_at: i64) -> Mention {
     }
 }
 async fn app() -> (tempfile::TempDir, axum::Router) {
+    app_with(None).await
+}
+const UMAMI_ID: &str = "d77cd9ea-3164-4954-a714-7e9eac333e1a";
+async fn app_with(umami: Option<&str>) -> (tempfile::TempDir, axum::Router) {
     let mut projects = vec![
         project(1, "mib", Some("mib"), LONG, 1_700_000_000),
         project(2, "unnamed", None, "Unnamed project tracker", 1_690_000_000),
@@ -88,6 +92,10 @@ async fn app() -> (tempfile::TempDir, axum::Router) {
         ),
     ];
     projects[0].builder_usernames = vec!["alice".into(), "a b&c".into()];
+    if umami.is_some() {
+        // A landing page needs a project; the default fixture keeps its sitemap unchanged.
+        projects[0].categories = vec!["productivity".into()];
+    }
     for i in 5..40 {
         projects.push(project(
             i,
@@ -154,6 +162,10 @@ async fn app() -> (tempfile::TempDir, axum::Router) {
     let config = Config {
         snapshot: path,
         public_origin: "https://example.test".into(),
+        analytics: umami.map(|id| wrkgn_web::config::Analytics {
+            website_id: id.into(),
+            domain: "example.test".into(),
+        }),
         ..Config::default()
     };
     (dir, router(AppState::load(config).await.unwrap()))
@@ -477,4 +489,49 @@ async fn date_and_source_results_are_noindex_with_home_canonical_and_controls() 
         headers[axum::http::header::LOCATION],
         "/categories/productivity/"
     );
+}
+
+#[tokio::test]
+async fn analytics_is_absent_by_default() {
+    let (_d, app) = app().await;
+    for uri in ["/", "/projects/mib/", "/categories/productivity/"] {
+        let (_, html, headers) = get(&app, uri).await;
+        assert!(!html.contains("umami"), "{uri}");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(!csp.contains("umami"));
+        assert!(csp.contains("script-src 'self';") && csp.contains("connect-src 'self';"));
+    }
+}
+#[tokio::test]
+async fn analytics_tag_csp_and_etag_when_enabled() {
+    let (_d, on_app) = app_with(Some(UMAMI_ID)).await;
+    let tag = format!(
+        "<script defer src=\"https://cloud.umami.is/script.js\" data-website-id=\"{UMAMI_ID}\" data-domains=\"example.test\"></script>"
+    );
+    for uri in [
+        "/",
+        "/projects/mib/",
+        "/categories/productivity/",
+        "/categories/",
+    ] {
+        let (status, html, headers) = get(&on_app, uri).await;
+        assert_eq!(status, 200, "{uri}");
+        assert!(head(&html).contains(&tag), "{uri}");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("script-src 'self' https://cloud.umami.is;"));
+        assert!(csp.contains("connect-src 'self' https://cloud.umami.is;"));
+    }
+    let (status, html, headers) = get(&on_app, "/no-such-page/").await;
+    assert_eq!(status, 404);
+    assert!(!html.contains("umami"));
+    assert!(
+        headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("umami")
+    );
+    let (_d2, plain) = self::app().await;
+    let (_, _, on) = get(&on_app, "/").await;
+    let (_, _, off) = get(&plain, "/").await;
+    assert_ne!(on[header::ETAG], off[header::ETAG]);
 }

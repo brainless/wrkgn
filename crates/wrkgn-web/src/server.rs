@@ -24,14 +24,28 @@ pub const BUILD_ID: &str = match option_env!("WRKGN_BUILD_ID") {
     None => "dev",
 };
 const SITEMAP_LIMIT: usize = 50_000;
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
+const UMAMI_ORIGIN: &str = "https://cloud.umami.is";
+fn csp(analytics: bool) -> HeaderValue {
+    let extra = if analytics {
+        format!(" {UMAMI_ORIGIN}")
+    } else {
+        String::new()
+    };
+    HeaderValue::from_str(&format!("default-src 'none'; script-src 'self'{extra}; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'{extra}; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")).unwrap()
+}
 #[derive(Clone)]
 pub struct AppState {
     pub snapshot: Arc<ArcSwap<Snapshot>>,
     pub config: Arc<Config>,
     pub rendering: Arc<Semaphore>,
+    csp: HeaderValue,
 }
 impl AppState {
+    /// Snapshot version plus the analytics ID, so toggling analytics invalidates cached ETags.
+    fn etag_version(&self, snapshot: &Snapshot) -> String {
+        let id = self.config.analytics.as_ref().map_or("", |a| &a.website_id);
+        format!("{}\0{id}", snapshot.metadata.version)
+    }
     pub async fn load(config: Config) -> Result<Self, String> {
         let path = config.snapshot.clone();
         let count = config.connections;
@@ -40,6 +54,7 @@ impl AppState {
             .map_err(|_| "snapshot loader failed")??;
         println!("snapshot loaded version={}", snapshot.metadata.version);
         Ok(Self {
+            csp: csp(config.analytics.is_some()),
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
             rendering: Arc::new(Semaphore::new(config.render_limit)),
             config: Arc::new(config),
@@ -60,11 +75,14 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state(state)
         .layer(CompressionLayer::new().gzip(true))
-        .layer(middleware::from_fn(finish_response))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            finish_response,
+        ))
+        .with_state(state)
 }
-async fn finish_response(req: Request, next: Next) -> Response {
+async fn finish_response(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -73,10 +91,9 @@ async fn finish_response(req: Request, next: Next) -> Response {
     response
         .headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, state.csp.clone());
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -219,7 +236,7 @@ fn redirect(
         "Redirecting",
         class,
         &state.config.cache,
-        &snapshot.metadata.version,
+        &state.etag_version(snapshot),
         url,
         headers,
     );
@@ -248,7 +265,7 @@ fn error(
             CacheClass::NoStore
         },
         &state.config.cache,
-        &snapshot.metadata.version,
+        &state.etag_version(snapshot),
         url,
         headers,
     )
@@ -282,7 +299,7 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
             serde_json::json!({"build":BUILD_ID,"snapshot":snapshot.metadata.version}).to_string(),
             CacheClass::NoStore,
             &state.config.cache,
-            &snapshot.metadata.version,
+            &state.etag_version(&snapshot),
             url,
             headers,
         );
@@ -298,7 +315,7 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
                 bytes,
                 CacheClass::Asset,
                 &state.config.cache,
-                &snapshot.metadata.version,
+                &state.etag_version(&snapshot),
                 path,
                 headers,
             ),
@@ -316,7 +333,7 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
             body,
             CacheClass::Public,
             &state.config.cache,
-            &snapshot.metadata.version,
+            &state.etag_version(&snapshot),
             path,
             headers,
         );
@@ -347,7 +364,7 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
                 body,
                 CacheClass::Public,
                 &state.config.cache,
-                &snapshot.metadata.version,
+                &state.etag_version(&snapshot),
                 path,
                 headers,
             ),
@@ -396,10 +413,12 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
         let path = path.to_owned();
         let query = req.uri().query().map(str::to_owned);
         let origin = state.config.public_origin.clone();
+        let analytics = state.config.analytics.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if let Some(facet) = discovery::index_facet(&path) {
-                let body = render::landing_index(&worker_snapshot, facet, &origin)?;
+                let body =
+                    render::landing_index(&worker_snapshot, facet, &origin, analytics.as_ref())?;
                 return Ok::<_, String>(Outcome::Page(body, CacheClass::Public, path));
             }
             let resolution = worker_snapshot.discovery.resolve(&path, query.as_deref());
@@ -419,9 +438,9 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
             // A landing page's fixed criterion is not a query criterion, so
             // `has_criteria` is false and it uses the Public class.
             let body = if resolution.state.fixed.is_some() {
-                render::landing(&worker_snapshot, &resolution, &origin)?
+                render::landing(&worker_snapshot, &resolution, &origin, analytics.as_ref())?
             } else {
-                render::listing(&worker_snapshot, &resolution, &origin)?
+                render::listing(&worker_snapshot, &resolution, &origin, analytics.as_ref())?
             };
             Ok(Outcome::Page(body, class, resolution.state.url()))
         })
@@ -444,7 +463,7 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
                 body,
                 class,
                 &state.config.cache,
-                &snapshot.metadata.version,
+                &state.etag_version(&snapshot),
                 &canonical,
                 headers,
             ),
@@ -474,14 +493,20 @@ async fn handle(State(state): State<AppState>, req: Request) -> Response {
             .await;
         return match result {
             Ok(Some((detail, related))) => {
-                match render::project(&snapshot, &detail, &related, &state.config.public_origin) {
+                match render::project(
+                    &snapshot,
+                    &detail,
+                    &related,
+                    &state.config.public_origin,
+                    state.config.analytics.as_ref(),
+                ) {
                     Ok(body) => response(
                         StatusCode::OK,
                         "text/html; charset=utf-8",
                         body,
                         CacheClass::Public,
                         &state.config.cache,
-                        &snapshot.metadata.version,
+                        &state.etag_version(&snapshot),
                         path,
                         headers,
                     ),

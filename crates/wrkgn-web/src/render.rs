@@ -1,4 +1,5 @@
 //! Compile-time escaped templates shared by standalone pages and modal fetches.
+use crate::config::Analytics;
 use crate::{
     discovery::{Facet, Resolution, Sort, State},
     metadata::{self, SITE_SUFFIX},
@@ -244,7 +245,8 @@ struct Head {
 }
 #[derive(Template)]
 #[template(path = "layout.html")]
-struct Layout {
+struct Layout<'a> {
+    analytics: Option<&'a Analytics>,
     title: String,
     description: String,
     canonical: String,
@@ -269,8 +271,10 @@ fn layout(
     head: Head,
     content: String,
     detail: bool,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     rendered(&Layout {
+        analytics,
         title: head.title,
         description: head.description,
         canonical: head.canonical,
@@ -403,6 +407,7 @@ pub fn listing(
     snapshot: &Snapshot,
     resolution: &Resolution,
     origin: &str,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     let state = &resolution.state;
     let content = list_section(
@@ -459,6 +464,7 @@ pub fn listing(
         },
         content,
         false,
+        analytics,
     )
 }
 fn project_count(total: usize) -> String {
@@ -473,6 +479,7 @@ pub fn landing(
     snapshot: &Snapshot,
     resolution: &Resolution,
     origin: &str,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     let state = &resolution.state;
     let fixed = state.fixed.as_ref().ok_or("not a landing page")?;
@@ -528,6 +535,7 @@ pub fn landing(
         },
         content,
         false,
+        analytics,
     )
 }
 struct IndexEntry {
@@ -545,7 +553,12 @@ struct LandingIndex {
     entries: Vec<IndexEntry>,
 }
 /// `/categories/`: every label with its description and project count.
-pub fn landing_index(snapshot: &Snapshot, facet: Facet, origin: &str) -> Result<String, String> {
+pub fn landing_index(
+    snapshot: &Snapshot,
+    facet: Facet,
+    origin: &str,
+    analytics: Option<&Analytics>,
+) -> Result<String, String> {
     let known = snapshot.discovery.options.get(facet);
     let mut entries: Vec<IndexEntry> = known
         .iter()
@@ -586,6 +599,7 @@ pub fn landing_index(snapshot: &Snapshot, facet: Facet, origin: &str) -> Result<
         },
         content,
         true,
+        analytics,
     )
 }
 struct Link {
@@ -633,6 +647,7 @@ pub fn project(
     detail: &Detail,
     related: &[RelatedProject],
     origin: &str,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     let index = snapshot
         .discovery
@@ -748,6 +763,7 @@ pub fn project(
         },
         content,
         true,
+        analytics,
     )
 }
 pub fn error(status: u16) -> String {
