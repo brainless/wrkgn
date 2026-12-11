@@ -332,6 +332,7 @@ type Record = (
     i64,
     i64,
     String,
+    i64,
 );
 type Group = (
     String,
@@ -340,6 +341,18 @@ type Group = (
     BTreeSet<String>,
     BTreeSet<String>,
 );
+
+/// UTC calendar year of a Unix timestamp (proleptic Gregorian civil-from-days).
+fn utc_year(seconds: i64) -> u16 {
+    let z = seconds.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month_index = (5 * doy + 2) / 153;
+    let year = yoe + era * 400 + i64::from(month_index >= 10);
+    year.clamp(0, i64::from(u16::MAX)) as u16
+}
 
 pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
     let conn = store.connection();
@@ -387,7 +400,7 @@ pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
         }
     }
     let records: Vec<Record> = {
-        let mut st=tx.prepare("SELECT p.id,p.slug,m.mention_key,m.name,m.source_item_id,m.description,m.problem,m.audience,m.builder_username,s.author,s.created_at,m.root_item_id,g.fingerprint FROM mentions m JOIN projects p ON p.id=m.project_id JOIN source_items s ON s.item_id=m.source_item_id JOIN processing_groups g ON g.root_item_id=m.root_item_id WHERE m.review_state='approved' AND p.suppressed=0 AND s.present_in_tree=1 AND s.deleted=0 AND s.dead=0 AND s.content_fingerprint=m.source_fingerprint AND s.created_at IS NOT NULL AND g.status='complete' AND NOT EXISTS(SELECT 1 FROM source_suppression x WHERE x.source_item_id=s.item_id) ORDER BY p.id,s.created_at DESC,m.id").map_err(|e|e.to_string())?;
+        let mut st=tx.prepare("SELECT p.id,p.slug,m.mention_key,m.name,m.source_item_id,m.description,m.problem,m.audience,m.builder_username,s.author,s.created_at,m.root_item_id,g.fingerprint,g.thread_id FROM mentions m JOIN projects p ON p.id=m.project_id JOIN source_items s ON s.item_id=m.source_item_id JOIN processing_groups g ON g.root_item_id=m.root_item_id WHERE m.review_state='approved' AND p.suppressed=0 AND s.present_in_tree=1 AND s.deleted=0 AND s.dead=0 AND s.content_fingerprint=m.source_fingerprint AND s.created_at IS NOT NULL AND g.status='complete' AND NOT EXISTS(SELECT 1 FROM source_suppression x WHERE x.source_item_id=s.item_id) ORDER BY p.id,s.created_at DESC,m.id").map_err(|e|e.to_string())?;
         let rows = st
             .query_map([], |r| {
                 Ok((
@@ -404,6 +417,7 @@ pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
+                    r.get(13)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -425,12 +439,13 @@ pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
         shared_at,
         root_id,
         group_fp,
+        thread_id,
     ) in records
     {
         if current_groups.get(&root_id) != Some(&group_fp) {
             continue;
         }
-        let is_show: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM thread_extraction_modes WHERE thread_id=?1 AND mode='show_hn')", [source_id], |r|r.get(0)).map_err(|e|e.to_string())?;
+        let is_show: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM thread_extraction_modes WHERE thread_id=?1 AND mode='show_hn')", [thread_id], |r|r.get(0)).map_err(|e|e.to_string())?;
         let evidence = public_evidence(&tx, &key)?;
         if evidence.is_none() || (is_show && evidence.as_ref().is_none_or(Vec::is_empty)) {
             continue;
@@ -533,7 +548,7 @@ pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
                 _ => {}
             }
         }
-        entry.1.push(json!({"name":name,"description":description,"problem":problem,"audience":audience,"builder_usernames":builders,"source_excerpt":source_excerpt,"evidence":evidence,"source_item_id":source_id,"source_url":source_url(source_id),"author":source_author,"shared_at":shared_at,"links":links}));
+        entry.1.push(json!({"name":name,"description":description,"problem":problem,"audience":audience,"builder_usernames":builders,"source_excerpt":source_excerpt,"evidence":evidence,"source_item_id":source_id,"source_url":source_url(source_id),"author":source_author,"shared_at":shared_at,"links":links,"source":if is_show {"show-hn"} else {"monthly"}}));
     }
     let mut discovery = Vec::new();
     let mut details = Vec::new();
@@ -544,6 +559,18 @@ pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
         let problem = first["problem"].as_str().map(str::to_string);
         let audience = first["audience"].as_str().map(str::to_string);
         let latest = first["shared_at"].as_i64().unwrap_or(0);
+        let sources: Vec<String> = mentions
+            .iter()
+            .filter_map(|m| m["source"].as_str().map(str::to_string))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let shared_years: Vec<u16> = mentions
+            .iter()
+            .filter_map(|m| m["shared_at"].as_i64().map(utc_year))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let builders: Vec<_> = builders.into_iter().collect();
         let categories: Vec<_> = categories.into_iter().collect();
         let audiences: Vec<_> = audiences.into_iter().collect();
@@ -590,6 +617,8 @@ pub fn export(store: &mut Store, destination: &Path) -> Result<String, String> {
             latest_shared_at: latest,
             comment_count,
             searchable_text,
+            sources,
+            shared_years,
         });
         details.push(Detail {
             id,

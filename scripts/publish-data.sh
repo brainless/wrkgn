@@ -66,19 +66,19 @@ if [[ $mode == publish ]]; then
     echo 'Local wrkgn-web checker missing. Run scripts/deploy.sh first, or build assets then cargo build -p wrkgn-web --release; alternatively pass --checker PATH.' >&2
     exit 1
   }
-  # Resolve exactly the schema-6 pointer contract and freeze a private local copy.
+  # Resolve exactly the schema-7 pointer contract and freeze a private local copy.
   version=$(python3 - "$export_root" "$scratch/public.sqlite" <<'PY'
 import json, pathlib, re, shutil, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 pointer = json.loads((root / 'current.json').read_text())
 version = pointer.get('version', '')
-if pointer.get('schema_version') != 6 or not isinstance(version, str) or not re.fullmatch('[0-9a-f]{16}', version):
+if pointer.get('schema_version') != 7 or not isinstance(version, str) or not re.fullmatch('[0-9a-f]{16}', version):
     sys.exit('Unsupported public snapshot pointer.')
 if pointer.get('snapshot') != f'snapshots/{version}/manifest.json':
     sys.exit('Unsafe public snapshot pointer.')
 directory = root / 'snapshots' / version
 manifest = json.loads((directory / 'manifest.json').read_text())
-if manifest.get('schema_version') != 6 or manifest.get('version') != version or manifest.get('database') != 'public.sqlite':
+if manifest.get('schema_version') != 7 or manifest.get('version') != version or manifest.get('database') != 'public.sqlite':
     sys.exit('Public manifest does not match selected snapshot.')
 source = directory / 'public.sqlite'
 if source.resolve().parent != directory.resolve() or not directory.resolve().is_relative_to(root):
@@ -88,7 +88,7 @@ print(version)
 PY
   )
   validation=$("$checker" check "$scratch/public.sqlite")
-  [[ $validation == "valid public snapshot schema=6 version=$version" ]] || {
+  [[ $validation == "valid public snapshot schema=7 version=$version" ]] || {
     echo 'Checker result does not match selected public snapshot version.' >&2; exit 1;
   }
   checksum=$(python3 - "$scratch/public.sqlite" <<'PY'
@@ -143,7 +143,7 @@ else
   fi
 fi
 validation=$(runuser -u wrkgn -- "$binary" check "$target/public.sqlite")
-[[ $validation == "valid public snapshot schema=6 version=$version" ]] || { echo 'Server validator rejected snapshot identity.' >&2; exit 1; }
+[[ $validation == "valid public snapshot schema=7 version=$version" ]] || { echo 'Server validator rejected snapshot identity.' >&2; exit 1; }
 health=
 wait_health() {
   local expected=$1 attempt

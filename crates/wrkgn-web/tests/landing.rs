@@ -72,6 +72,8 @@ fn project(id: i64, category: &str) -> Discovery {
         latest_shared_at: 1_700_000_000 + id,
         comment_count: 0,
         searchable_text: format!("project {id}"),
+        sources: vec!["monthly".into()],
+        shared_years: vec![2023],
     }
 }
 fn detail(p: &Discovery) -> Detail {
@@ -89,6 +91,7 @@ fn detail(p: &Discovery) -> Detail {
             author: Some("alice".into()),
             shared_at: p.latest_shared_at,
             source_excerpt: "excerpt".into(),
+            source: "monthly".into(),
             builder_usernames: vec![],
             links: vec![],
             evidence: vec![Evidence {
@@ -109,7 +112,7 @@ async fn fixture(render_limit: usize) -> Fixture {
     projects.extend((36..=38).map(|i| project(i, "games")));
     let details: Vec<Detail> = projects.iter().map(detail).collect();
     let metadata = Metadata {
-        schema_version: 6,
+        schema_version: 7,
         version: "0123456789abcdef".into(),
         exported_at: 100,
         categories: CATEGORIES

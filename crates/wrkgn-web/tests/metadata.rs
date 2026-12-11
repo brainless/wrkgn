@@ -40,6 +40,8 @@ fn project(id: i64, slug: &str, name: Option<&str>, description: &str, at: i64) 
         latest_shared_at: at,
         comment_count: 0,
         searchable_text: format!("{slug} {description}"),
+        sources: vec!["monthly".into()],
+        shared_years: vec![2023],
     }
 }
 fn mention(p: &Discovery, shared_at: i64) -> Mention {
@@ -53,6 +55,7 @@ fn mention(p: &Discovery, shared_at: i64) -> Mention {
         author: Some("alice".into()),
         shared_at,
         source_excerpt: "excerpt".into(),
+        source: if p.id == 4 { "show-hn" } else { "monthly" }.into(),
         builder_usernames: p.builder_usernames.clone(),
         links: vec![],
         evidence: vec![Evidence {
@@ -66,6 +69,10 @@ fn mention(p: &Discovery, shared_at: i64) -> Mention {
     }
 }
 async fn app() -> (tempfile::TempDir, axum::Router) {
+    app_with(None).await
+}
+const UMAMI_ID: &str = "d77cd9ea-3164-4954-a714-7e9eac333e1a";
+async fn app_with(umami: Option<&str>) -> (tempfile::TempDir, axum::Router) {
     let mut projects = vec![
         project(1, "mib", Some("mib"), LONG, 1_700_000_000),
         project(2, "unnamed", None, "Unnamed project tracker", 1_690_000_000),
@@ -85,6 +92,10 @@ async fn app() -> (tempfile::TempDir, axum::Router) {
         ),
     ];
     projects[0].builder_usernames = vec!["alice".into(), "a b&c".into()];
+    if umami.is_some() {
+        // A landing page needs a project; the default fixture keeps its sitemap unchanged.
+        projects[0].categories = vec!["productivity".into()];
+    }
     for i in 5..40 {
         projects.push(project(
             i,
@@ -109,7 +120,7 @@ async fn app() -> (tempfile::TempDir, axum::Router) {
         })
         .collect();
     let metadata = Metadata {
-        schema_version: 6,
+        schema_version: 7,
         version: "0123456789abcdef".into(),
         exported_at: 100,
         categories: taxonomy(&[
@@ -151,6 +162,10 @@ async fn app() -> (tempfile::TempDir, axum::Router) {
     let config = Config {
         snapshot: path,
         public_origin: "https://example.test".into(),
+        analytics: umami.map(|id| wrkgn_web::config::Analytics {
+            website_id: id.into(),
+            domain: "example.test".into(),
+        }),
         ..Config::default()
     };
     (dir, router(AppState::load(config).await.unwrap()))
@@ -436,4 +451,87 @@ async fn fonts_are_self_hosted_and_preloaded() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn date_and_source_results_are_noindex_with_home_canonical_and_controls() {
+    let (_d, app) = app().await;
+    let (_, home, _) = get(&app, "/").await;
+    // Sidebar order: search, date range, source, then the taxonomy filters.
+    let at = |needle: &str| home.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    assert!(at("id=\"project-search\"") < at("name=\"from\""));
+    assert!(at("name=\"from\"") < at("name=\"to\""));
+    assert!(at("name=\"to\"") < at("<legend>Source"));
+    assert!(at("<legend>Source") < at("<legend>Category"));
+    assert!(home.contains("value=\"show-hn\"") && home.contains("Show HN"));
+    assert!(home.contains("What are you working on?"));
+    assert!(home.find("value=\"2023\"").unwrap() < home.find("value=\"2019\"").unwrap());
+    for uri in ["/?source=show-hn", "/?from=2022", "/?from=2020&to=2022"] {
+        let (status, page, _) = get(&app, uri).await;
+        assert_eq!(status, 200, "{uri}");
+        let h = head(&page);
+        assert!(
+            h.contains("<meta name=\"robots\" content=\"noindex, follow\">"),
+            "{uri}"
+        );
+        assert!(
+            h.contains("<link rel=\"canonical\" href=\"https://example.test/\">"),
+            "{uri}"
+        );
+    }
+    let (_, page, _) = get(&app, "/?from=2022&to=2022&source=show-hn").await;
+    assert!(page.contains("<option value=\"2022\" selected>"));
+    assert!(page.contains("value=\"show-hn\" data-filter-input=\"source\" checked"));
+    // Landing pages ignore the parameters.
+    let (status, _, headers) = get(&app, "/categories/productivity/?from=2022").await;
+    assert_eq!(status, 301);
+    assert_eq!(
+        headers[axum::http::header::LOCATION],
+        "/categories/productivity/"
+    );
+}
+
+#[tokio::test]
+async fn analytics_is_absent_by_default() {
+    let (_d, app) = app().await;
+    for uri in ["/", "/projects/mib/", "/categories/productivity/"] {
+        let (_, html, headers) = get(&app, uri).await;
+        assert!(!html.contains("umami"), "{uri}");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(!csp.contains("umami"));
+        assert!(csp.contains("script-src 'self';") && csp.contains("connect-src 'self';"));
+    }
+}
+#[tokio::test]
+async fn analytics_tag_csp_and_etag_when_enabled() {
+    let (_d, on_app) = app_with(Some(UMAMI_ID)).await;
+    let tag = format!(
+        "<script defer src=\"https://cloud.umami.is/script.js\" data-website-id=\"{UMAMI_ID}\" data-domains=\"example.test\"></script>"
+    );
+    for uri in [
+        "/",
+        "/projects/mib/",
+        "/categories/productivity/",
+        "/categories/",
+    ] {
+        let (status, html, headers) = get(&on_app, uri).await;
+        assert_eq!(status, 200, "{uri}");
+        assert!(head(&html).contains(&tag), "{uri}");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("script-src 'self' https://cloud.umami.is;"));
+        assert!(csp.contains("connect-src 'self' https://cloud.umami.is;"));
+    }
+    let (status, html, headers) = get(&on_app, "/no-such-page/").await;
+    assert_eq!(status, 404);
+    assert!(!html.contains("umami"));
+    assert!(
+        headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("umami")
+    );
+    let (_d2, plain) = self::app().await;
+    let (_, _, on) = get(&on_app, "/").await;
+    let (_, _, off) = get(&plain, "/").await;
+    assert_ne!(on[header::ETAG], off[header::ETAG]);
 }

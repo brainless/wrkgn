@@ -15,6 +15,8 @@ fn p(id: i64, date: i64, builder: &str, cats: &[&str], auds: &[&str]) -> Discove
         latest_shared_at: date,
         comment_count: 0,
         searchable_text: String::new(),
+        sources: vec!["monthly".into()],
+        shared_years: vec![2023],
     }
 }
 /// "dev" and "ai" are the two largest; "rare" and "mid" are small.

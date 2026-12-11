@@ -31,6 +31,19 @@ impl Default for CacheConfig {
         }
     }
 }
+/// Optional Umami Cloud analytics: the website ID and the one host allowed to report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Analytics {
+    pub website_id: String,
+    pub domain: String,
+}
+fn valid_uuid(v: &str) -> bool {
+    v.len() == 36
+        && v.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -39,6 +52,7 @@ pub struct Config {
     pub connections: usize,
     pub render_limit: usize,
     pub cache: CacheConfig,
+    pub analytics: Option<Analytics>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -49,10 +63,11 @@ impl Default for Config {
             connections: 4,
             render_limit: 8,
             cache: CacheConfig::default(),
+            analytics: None,
         }
     }
 }
-pub const HELP: &str = "Usage: wrkgn-web [--bind 127.0.0.1:3000] [--snapshot PATH] [--public-origin https://wrkgn.com]\n       wrkgn-web check <snapshot-root-or-public.sqlite>\nOptions also use WRKGN_WEB_<UPPERCASE_NAME> environment variables (hyphens become underscores).\n--connections 4 --render-limit 8\nCache seconds: --browser-ttl 60 --edge-public-ttl 604800 --edge-filtered-ttl 86400\n--browser-search-ttl 15 --edge-search-ttl 3600 --short-ttl 30\n--browser-redirect-ttl 86400 --edge-redirect-ttl 604800 --asset-ttl 31536000\n--stale-revalidate 86400 --stale-error 604800\nBuild identifier: compile-time WRKGN_BUILD_ID, default dev. SIGHUP reloads the selected snapshot.";
+pub const HELP: &str = "Usage: wrkgn-web [--bind 127.0.0.1:3000] [--snapshot PATH] [--public-origin https://wrkgn.com] [--umami-website-id UUID]\n       wrkgn-web check <snapshot-root-or-public.sqlite>\nOptions also use WRKGN_WEB_<UPPERCASE_NAME> environment variables (hyphens become underscores).\n--connections 4 --render-limit 8\nCache seconds: --browser-ttl 60 --edge-public-ttl 604800 --edge-filtered-ttl 86400\n--browser-search-ttl 15 --edge-search-ttl 3600 --short-ttl 30\n--browser-redirect-ttl 86400 --edge-redirect-ttl 604800 --asset-ttl 31536000\n--stale-revalidate 86400 --stale-error 604800\nOptional Umami Cloud analytics: --umami-website-id UUID (empty disables; script limited to the public origin host).\nBuild identifier: compile-time WRKGN_BUILD_ID, default dev. SIGHUP reloads the selected snapshot.";
 impl Config {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut config = Self::default();
@@ -60,6 +75,7 @@ impl Config {
             "bind",
             "snapshot",
             "public-origin",
+            "umami-website-id",
             "connections",
             "render-limit",
             "browser-ttl",
@@ -104,6 +120,9 @@ impl Config {
             return Err("public origin must be an http(s) origin without a path, credentials, query, or fragment".into());
         }
         config.public_origin = origin.origin().ascii_serialization();
+        if let Some(analytics) = config.analytics.as_mut() {
+            analytics.domain = origin.host_str().ok_or("invalid public origin")?.to_owned();
+        }
         if config.connections == 0
             || config.connections > 32
             || config.render_limit == 0
@@ -123,6 +142,20 @@ impl Config {
             "bind" => self.bind = value.parse().map_err(|_| "invalid bind address")?,
             "snapshot" => self.snapshot = value.into(),
             "public-origin" => self.public_origin = value.into(),
+            "umami-website-id" => {
+                let value = value.trim();
+                // The domain is derived from the public origin once all options are read.
+                self.analytics = if value.is_empty() {
+                    None
+                } else if valid_uuid(value) {
+                    Some(Analytics {
+                        website_id: value.to_ascii_lowercase(),
+                        domain: String::new(),
+                    })
+                } else {
+                    return Err("umami-website-id must be a UUID".into());
+                };
+            }
             "connections" => {
                 self.connections =
                     usize::try_from(number()?).map_err(|_| "connections too large")?
@@ -145,5 +178,40 @@ impl Config {
             _ => return Err(format!("unknown option --{name}")),
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(args: &[&str]) -> Result<Config, String> {
+        Config::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn umami_id_validation() {
+        let id = "D77CD9EA-3164-4954-A714-7E9EAC333E1A";
+        let c = parse(&["--umami-website-id", id]).unwrap();
+        let a = c.analytics.unwrap();
+        assert_eq!(a.website_id, id.to_lowercase());
+        assert_eq!(a.domain, "wrkgn.com");
+        assert!(parse(&["--umami-website-id", "nope"]).is_err());
+        assert!(parse(&["--umami-website-id", &id.replace('-', "x")]).is_err());
+        assert!(
+            parse(&["--umami-website-id", ""])
+                .unwrap()
+                .analytics
+                .is_none()
+        );
+        assert!(parse(&[]).unwrap().analytics.is_none());
+    }
+    #[test]
+    fn umami_domain_excludes_port() {
+        let c = parse(&[
+            "--public-origin",
+            "http://localhost:3000",
+            "--umami-website-id",
+            "d77cd9ea-3164-4954-a714-7e9eac333e1a",
+        ])
+        .unwrap();
+        assert_eq!(c.analytics.unwrap().domain, "localhost");
     }
 }

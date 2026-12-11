@@ -320,6 +320,11 @@ fn extraction_review_rerun_and_export() {
     }
     publication::export(&mut store, &dir.path().join("public")).unwrap();
     assert_eq!(discovery(&dir).len(), 4);
+    assert!(
+        discovery(&dir)
+            .iter()
+            .all(|p| p["sources"] == serde_json::json!(["monthly"]) && p["shared_years"].is_array())
+    );
     let skipped = process_thread(&mut store, 100, &model(vec![]), false).unwrap();
     assert_eq!(skipped.skipped, 3);
     assert_eq!(discovery(&dir).len(), 4);

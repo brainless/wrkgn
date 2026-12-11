@@ -1,4 +1,5 @@
 //! Compile-time escaped templates shared by standalone pages and modal fetches.
+use crate::config::Analytics;
 use crate::{
     discovery::{Facet, Resolution, Sort, State},
     metadata::{self, SITE_SUFFIX},
@@ -120,9 +121,40 @@ fn sorts(state: &State) -> Vec<Choice> {
 #[template(path = "controls.html")]
 struct Controls {
     query: String,
+    from_years: Vec<Choice>,
+    to_years: Vec<Choice>,
     groups: Vec<Group>,
     sorts: Vec<Choice>,
     detail: bool,
+}
+fn source_label(slug: &str) -> &str {
+    match slug {
+        "show-hn" => "Show HN",
+        "monthly" => "What are you working on?",
+        other => other,
+    }
+}
+/// Year options, newest first, behind a blank "Any".
+fn year_choices(snapshot: &Snapshot, selected: Option<u16>) -> Vec<Choice> {
+    std::iter::once(Choice {
+        slug: String::new(),
+        label: "Any".into(),
+        selected: selected.is_none(),
+    })
+    .chain(
+        snapshot
+            .discovery
+            .options
+            .years
+            .iter()
+            .rev()
+            .map(|y| Choice {
+                slug: format!("{y:04}"),
+                label: format!("{y:04}"),
+                selected: selected == Some(*y),
+            }),
+    )
+    .collect()
 }
 fn controls(snapshot: &Snapshot, state: &State, detail: bool) -> Result<String, String> {
     let groups = [
@@ -165,8 +197,29 @@ fn controls(snapshot: &Snapshot, state: &State, detail: bool) -> Result<String, 
             .collect(),
     })
     .collect();
+    let mut groups: Vec<Group> = groups;
+    groups.insert(
+        0,
+        Group {
+            name: "source",
+            label: "Source",
+            values: snapshot
+                .discovery
+                .options
+                .source
+                .iter()
+                .map(|slug| Choice {
+                    slug: slug.clone(),
+                    label: source_label(slug).into(),
+                    selected: state.source.contains(slug),
+                })
+                .collect(),
+        },
+    );
     rendered(&Controls {
         query: state.q.clone(),
+        from_years: year_choices(snapshot, state.from),
+        to_years: year_choices(snapshot, state.to),
         groups,
         sorts: sorts(state),
         detail,
@@ -192,7 +245,8 @@ struct Head {
 }
 #[derive(Template)]
 #[template(path = "layout.html")]
-struct Layout {
+struct Layout<'a> {
+    analytics: Option<&'a Analytics>,
     title: String,
     description: String,
     canonical: String,
@@ -217,8 +271,10 @@ fn layout(
     head: Head,
     content: String,
     detail: bool,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     rendered(&Layout {
+        analytics,
         title: head.title,
         description: head.description,
         canonical: head.canonical,
@@ -351,6 +407,7 @@ pub fn listing(
     snapshot: &Snapshot,
     resolution: &Resolution,
     origin: &str,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     let state = &resolution.state;
     let content = list_section(
@@ -407,6 +464,7 @@ pub fn listing(
         },
         content,
         false,
+        analytics,
     )
 }
 fn project_count(total: usize) -> String {
@@ -421,6 +479,7 @@ pub fn landing(
     snapshot: &Snapshot,
     resolution: &Resolution,
     origin: &str,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     let state = &resolution.state;
     let fixed = state.fixed.as_ref().ok_or("not a landing page")?;
@@ -476,6 +535,7 @@ pub fn landing(
         },
         content,
         false,
+        analytics,
     )
 }
 struct IndexEntry {
@@ -493,7 +553,12 @@ struct LandingIndex {
     entries: Vec<IndexEntry>,
 }
 /// `/categories/`: every label with its description and project count.
-pub fn landing_index(snapshot: &Snapshot, facet: Facet, origin: &str) -> Result<String, String> {
+pub fn landing_index(
+    snapshot: &Snapshot,
+    facet: Facet,
+    origin: &str,
+    analytics: Option<&Analytics>,
+) -> Result<String, String> {
     let known = snapshot.discovery.options.get(facet);
     let mut entries: Vec<IndexEntry> = known
         .iter()
@@ -534,6 +599,7 @@ pub fn landing_index(snapshot: &Snapshot, facet: Facet, origin: &str) -> Result<
         },
         content,
         true,
+        analytics,
     )
 }
 struct Link {
@@ -581,6 +647,7 @@ pub fn project(
     detail: &Detail,
     related: &[RelatedProject],
     origin: &str,
+    analytics: Option<&Analytics>,
 ) -> Result<String, String> {
     let index = snapshot
         .discovery
@@ -696,6 +763,7 @@ pub fn project(
         },
         content,
         true,
+        analytics,
     )
 }
 pub fn error(status: u16) -> String {
