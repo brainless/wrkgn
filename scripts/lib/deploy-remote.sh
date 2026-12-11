@@ -16,11 +16,28 @@ old_snapshot=${old_snapshot#"$data/"}
 [[ -z $old_snapshot || $old_snapshot =~ ^snapshots/[a-f0-9]{16}$ ]] || { echo 'Unexpected snapshot pointer.' >&2; exit 1; }
 switched=false
 seeded=false
+snapshot_switch=false
+snapshot_target=
 health='No health response received.'
 atomic_pointer() {
   local pointer=$1 destination=$2
   ln -s "$destination" "$pointer.next.$$"
   mv -Tf "$pointer.next.$$" "$pointer"
+}
+# Install (or verify an existing) immutable snapshot, validated by binary $3.
+install_snapshot() {
+  local sha=$2 binary=$3 dir="$data/snapshots/$1" incoming
+  if [[ ! -e $dir ]]; then
+    incoming="$data/snapshots/.incoming-deploy-$release_id"
+    install -d -m 755 "$incoming"
+    install -m 444 -o root -g root "$upload/public.sqlite" "$incoming/public.sqlite"
+    printf '%s  %s\n' "$sha" "$incoming/public.sqlite" | sha256sum --check --status
+    "$binary" check "$incoming/public.sqlite"
+    mv -T "$incoming" "$dir"
+  else
+    printf '%s  %s\n' "$sha" "$dir/public.sqlite" | sha256sum --check --status
+    "$binary" check "$dir/public.sqlite"
+  fi
 }
 wait_healthy() {
   local expected_build=$1 expected_version=$2 attempt
@@ -45,6 +62,10 @@ recover() {
   trap - ERR INT TERM HUP
   if $switched; then
     echo "Release activation failed; restoring previous release. Last health: $health" >&2
+    if $snapshot_switch && [[ -n $old_snapshot ]]; then
+      # The release and snapshot were switched as a pair; restore both.
+      atomic_pointer "$data/current" "$old_snapshot"
+    fi
     if [[ -n $old ]]; then
       atomic_pointer "$base/current" "$old"
       if systemctl restart wrkgn-web.service && wait_healthy "${old#releases/}" "${old_snapshot#snapshots/}"; then
@@ -58,7 +79,7 @@ recover() {
     fi
     if $seeded && [[ -z $old_snapshot ]]; then rm -f "$data/current"; fi
   fi
-  rm -f "$base/current.next.$$" "$base/previous.next.$$" "$data/current.next.$$"
+  rm -f "$base/current.next.$$" "$base/previous.next.$$" "$data/current.next.$$" "$data/previous.next.$$"
   ((status != 0)) || status=1
   exit "$status"
 }
@@ -68,7 +89,20 @@ if [[ $mode == rollback ]]; then
   [[ $destination =~ ^releases/[a-zA-Z0-9._-]+$ && $destination != "$old" ]] || { echo 'No previous release is available.' >&2; exit 1; }
   release_id=${destination#releases/}
   [[ -x $base/$destination/wrkgn-web ]] || { echo 'Previous binary is missing.' >&2; exit 1; }
-  "$base/$destination/wrkgn-web" check "$data/current/public.sqlite"
+  if reason=$("$base/$destination/wrkgn-web" check "$data/current/public.sqlite" 2>&1); then
+    echo "$reason"
+  else
+    # Schema break: the previous binary needs the previous snapshot, if any.
+    previous_snapshot=$(readlink "$data/previous" || true)
+    previous_snapshot=${previous_snapshot#"$data/"}
+    [[ $previous_snapshot =~ ^snapshots/[a-f0-9]{16}$ && $previous_snapshot != "$old_snapshot" && -f $data/$previous_snapshot/public.sqlite ]] || {
+      echo "The previous release rejects the selected snapshot ($reason) and no previous snapshot is available." >&2; exit 1; }
+    "$base/$destination/wrkgn-web" check "$data/$previous_snapshot/public.sqlite" || {
+      echo 'The previous release also rejects the previous snapshot; cannot roll back.' >&2; exit 1; }
+    echo "The previous release rejects the selected snapshot; rolling back release and snapshot together ($old_snapshot -> $previous_snapshot)."
+    snapshot_switch=true
+    snapshot_target=$previous_snapshot
+  fi
 else
   release_id=$3 upload=$4 binary_sha=$5 commit=$6 snapshot_version=$7 snapshot_sha=$8
   [[ $release_id =~ ^[a-zA-Z0-9._-]+$ && $upload =~ ^/tmp/wrkgn-deploy\.[a-zA-Z0-9]+$ ]] || exit 1
@@ -85,34 +119,36 @@ else
   printf '%s\n' "$binary_sha" > "$temporary/sha256"
   if [[ -z $old_snapshot ]]; then
     # Bootstrap only: subsequent deploys do not publish or alter snapshots.
-    snapshot_dir="$data/snapshots/$snapshot_version"
-    if [[ ! -e $snapshot_dir ]]; then
-      incoming_snapshot="$data/snapshots/.incoming-deploy-$release_id"
-      install -d -m 755 "$incoming_snapshot"
-      install -m 444 -o root -g root "$upload/public.sqlite" "$incoming_snapshot/public.sqlite"
-      printf '%s  %s\n' "$snapshot_sha" "$incoming_snapshot/public.sqlite" | sha256sum --check --status
-      "$temporary/wrkgn-web" check "$incoming_snapshot/public.sqlite"
-      mv -T "$incoming_snapshot" "$snapshot_dir"
-    else
-      printf '%s  %s\n' "$snapshot_sha" "$snapshot_dir/public.sqlite" | sha256sum --check --status
-      "$temporary/wrkgn-web" check "$snapshot_dir/public.sqlite"
-    fi
+    install_snapshot "$snapshot_version" "$snapshot_sha" "$temporary/wrkgn-web"
     seeded=true
     # Mark a transaction before changing either selected pointer.
     switched=true
     atomic_pointer "$data/current" "snapshots/$snapshot_version"
     echo "Seeded initial public snapshot $snapshot_version."
+  elif reason=$("$temporary/wrkgn-web" check "$data/current/public.sqlite" 2>&1); then
+    # Selected snapshot is compatible: keep it; data is published separately.
+    echo "$reason"
   else
-    "$temporary/wrkgn-web" check "$data/current/public.sqlite"
+    # Schema break: the new release cannot serve the selected snapshot.
+    echo "Selected snapshot ${old_snapshot#snapshots/} is incompatible with release $release_id ($reason)." >&2
+    [[ ${old_snapshot#snapshots/} != "$snapshot_version" ]] || {
+      echo 'The uploaded export is the selected snapshot and the new release rejects it; fix the export or release.' >&2; exit 1; }
+    echo "Switching the snapshot to the uploaded export $snapshot_version together with the release." >&2
+    install_snapshot "$snapshot_version" "$snapshot_sha" "$temporary/wrkgn-web"
+    snapshot_switch=true
+    snapshot_target=snapshots/$snapshot_version
   fi
   mv -T "$temporary" "$base/$destination"
 fi
-expected_snapshot=$(basename "$(readlink "$data/current")")
+# Mark a transaction before changing any selected pointer.
 switched=true
+if $snapshot_switch; then atomic_pointer "$data/current" "$snapshot_target"; fi
+expected_snapshot=$(basename "$(readlink "$data/current")")
 atomic_pointer "$base/current" "$destination"
 systemctl restart wrkgn-web.service
 wait_healthy "$release_id" "$expected_snapshot" || { echo "Health verification failed: $health" >&2; false; }
 if [[ -n $old && $old != "$destination" ]]; then atomic_pointer "$base/previous" "$old"; fi
+if $snapshot_switch && [[ -n $old_snapshot ]]; then atomic_pointer "$data/previous" "$data/$old_snapshot"; fi
 switched=false
 trap - ERR INT TERM HUP
 echo "Healthy release $release_id; snapshot $expected_snapshot."
